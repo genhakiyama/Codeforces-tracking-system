@@ -40,6 +40,17 @@ RATE_LIMIT_STATUS_CODES = {429}
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 RETRY_AFTER_RE = re.compile(r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|m)?", re.IGNORECASE)
 
+FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`[^`]+`")
+LATEX_BLOCK_RE = re.compile(r"\$\$.*?\$\$", re.DOTALL)
+LATEX_INLINE_RE = re.compile(r"\$[^$\n]+\$")
+URL_RE = re.compile(r"https?://\S+")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+VI_DIACRITIC_RE = re.compile(
+    r"[ăâđêôơưáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]",
+    re.IGNORECASE,
+)
+
 BLOG_URL_RE = re.compile(r"^https?://codeforces\.com/blog/entry/(\d+)/?$")
 
 
@@ -401,6 +412,60 @@ def chunk_text(text: str, max_chars: int = 6000) -> list[str]:
     return chunks
 
 
+def _strip_non_prose(text: str) -> str:
+    cleaned = FENCED_CODE_RE.sub(" ", text)
+    cleaned = LATEX_BLOCK_RE.sub(" ", cleaned)
+    cleaned = LATEX_INLINE_RE.sub(" ", cleaned)
+    cleaned = INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = URL_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def is_vietnamese_text(text: str) -> bool:
+    """Heuristically verify that prose (excluding code/LaTeX/URLs) is written in Vietnamese."""
+    prose = _strip_non_prose(text)
+    letters = [ch for ch in prose if ch.isalpha()]
+    if len(letters) < 20:
+        return True
+
+    cjk_count = len(CJK_RE.findall(prose))
+    # Allow brief parenthetical Chinese titles/names, but reject untranslated Chinese prose
+    if cjk_count > 20 and (cjk_count / len(letters)) > 0.08:
+        return False
+
+    vi_count = len(VI_DIACRITIC_RE.findall(prose))
+    if len(letters) >= 40 and vi_count == 0:
+        return False
+
+    return True
+
+
+def ensure_vietnamese(
+    client: LLMClient,
+    text: str,
+    *,
+    context_label: str = "nội dung",
+) -> str:
+    """Guarantee LLM prose output is in Vietnamese; perform one translation/rewrite pass if not."""
+    if not text or is_vietnamese_text(text):
+        return text
+
+    logger.warning(
+        "Detected non-Vietnamese prose in %s; running mandatory Vietnamese rewrite pass.",
+        context_label,
+    )
+    system_prompt = (
+        "Bạn là biên tập viên chuyên ngành lập trình thi đấu tiếng Việt. "
+        "Chuyển đổi TOÀN BỘ văn bản sau sang 100% tiếng Việt có dấu tự nhiên, chính xác. "
+        "KHÔNG để sót đoạn tiếng Trung hay tiếng Anh trong phần giải thích. "
+        "TUYỆT ĐỐI GIỮ NGUYÊN: các khối code (```...```), công thức LaTeX ($...$, $$...$$), URL, "
+        "số liệu thống kê, tên thuật toán tiếng Anh chuyên ngành và tên bài báo/tác giả gốc (nếu có). "
+        "Chỉ trả về nội dung tiếng Việt đã chỉnh sửa, không thêm lời bình luận."
+    )
+    rewritten = client.chat(system_prompt, text, temperature=0.1)
+    return rewritten or text
+
+
 def generate_reason(
     client: LLMClient,
     algo: dict[str, Any],
@@ -412,7 +477,8 @@ def generate_reason(
     system_prompt = (
         "Bạn là huấn luyện viên lập trình thi đấu Codeforces chuyên sâu về các thuật toán từ luận văn "
         "đội tuyển quốc gia Trung Quốc (IOI 国家集训队论文) và tài liệu nghiên cứu thuật toán. "
-        "Viết đoạn giải thích ngắn gọn bằng tiếng Việt (3-5 câu) giải thích vì sao thuật toán này phù hợp với người dùng. "
+        "Viết đoạn giải thích ngắn gọn (3-5 câu) giải thích vì sao thuật toán này phù hợp với người dùng. "
+        "BẮT BUỘC: TOÀN BỘ đoạn văn PHẢI viết 100% bằng tiếng Việt có dấu tự nhiên (không viết bằng tiếng Anh hay tiếng Trung). "
         "BẮT BUỘC: trích dẫn chính xác số liệu được cung cấp, nêu rõ quy tắc ưu tiên (focus rule) đã kích hoạt. "
         "Nếu dữ liệu có `paper_ref` (bài báo / 国家集训队论文 gốc), BẮT BUỘC trích dẫn rõ tên paper, tác giả, năm "
         "và nêu giá trị thực chiến của kỹ thuật này trong lập trình thi đấu. "
@@ -432,7 +498,8 @@ def generate_reason(
     if revision_instructions:
         user_prompt += "\n\nYêu cầu chỉnh sửa từ giám khảo:\n- " + "\n- ".join(revision_instructions)
 
-    return client.chat(system_prompt, user_prompt, temperature=0.2)
+    out = client.chat(system_prompt, user_prompt, temperature=0.2)
+    return ensure_vietnamese(client, out, context_label=f"reason_vi ({algo['name']})")
 
 
 def translate_blog(
@@ -441,14 +508,15 @@ def translate_blog(
     translation_cfg: dict[str, Any],
     revision_instructions: list[str] | None = None,
 ) -> str:
-    """Translate a Codeforces blog to Vietnamese in chunks while preserving code, LaTeX, and URLs."""
+    """Translate a Codeforces or Chinese blog to Vietnamese in chunks while preserving code, LaTeX, and URLs."""
     chunk_chars = int(translation_cfg.get("chunk_chars", 6000))
     keep_list = ", ".join(translation_cfg.get("keep_untranslated", ["code_blocks", "latex", "urls", "algorithm_names"]))
 
     system_prompt = (
         "Bạn là dịch giả chuyên ngành lập trình thi đấu (competitive programming). "
         "Bài viết gốc có thể bằng tiếng Trung hoặc tiếng Anh. "
-        "Dịch toàn bộ nội dung sang tiếng Việt tự nhiên, chính xác, giữ nguyên thuật ngữ lập trình thi đấu tiếng Anh chuyên ngành. "
+        "BẮT BUỘC dịch TOÀN BỘ nội dung sang 100% tiếng Việt có dấu tự nhiên, chính xác; KHÔNG để sót đoạn tiếng Trung hay tiếng Anh. "
+        "Giữ nguyên thuật ngữ lập trình thi đấu tiếng Anh chuyên ngành phổ biến. "
         f"TUYỆT ĐỐI GIỮ NGUYÊN KHÔNG DỊCH VÀ KHÔNG SỬA: {keep_list}. "
         "Không bịa thêm nội dung, không thay đổi độ phức tạp hay điều kiện biên."
     )
@@ -459,11 +527,13 @@ def translate_blog(
         user_prompt = f"Phần {idx}/{len(chunks)} của bài viết:\n\n{chunk}"
         if revision_instructions:
             user_prompt += "\n\nLưu ý chỉnh sửa từ giám khảo:\n- " + "\n- ".join(revision_instructions)
-        translated_parts.append(client.chat(system_prompt, user_prompt, temperature=0.1))
+        part = client.chat(system_prompt, user_prompt, temperature=0.1)
+        part = ensure_vietnamese(client, part, context_label=f"translation_vi chunk {idx}/{len(chunks)}")
+        translated_parts.append(part)
 
     header_lines: list[str] = [f"# {blog.get('title', 'Untitled Blog')}"]
     if translation_cfg.get("include_author", True):
-        header_lines.append(f"- **Tác giả:** {blog.get('author', 'Unknown')}")
+        header_lines.append(f"- **Tác giả / Nguồn:** {blog.get('author', 'Không rõ')}")
     if translation_cfg.get("include_original_link", True):
         header_lines.append(f"- **Bài gốc:** {blog.get('url', '')}")
     header_lines.append("")
@@ -488,6 +558,7 @@ def summarize_blog(
 
     system_prompt = (
         "Bạn là trợ lý tóm tắt bài học lập trình thi đấu bằng tiếng Việt. "
+        "BẮT BUỘC viết 100% bằng tiếng Việt có dấu tự nhiên (không viết tiếng Anh hay tiếng Trung). "
         f"Tóm tắt KHÔNG ĐƯỢC vượt quá {max_words} từ. "
         "Bắt buộc có đầy đủ tất cả các mục sau:\n"
         f"{sections_md}\n"
@@ -504,7 +575,8 @@ def summarize_blog(
     if revision_instructions:
         user_prompt += "\n\nYêu cầu chỉnh sửa từ giám khảo:\n- " + "\n- ".join(revision_instructions)
 
-    return client.chat(system_prompt, user_prompt, temperature=0.2)
+    out = client.chat(system_prompt, user_prompt, temperature=0.2)
+    return ensure_vietnamese(client, out, context_label=f"summary_vi ({blog.get('title', 'blog')})")
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +784,10 @@ def judge_suggestion(
     system_prompt = (
         "You are a strict, evidence-based judge for a Codeforces algorithm recommendation pipeline. "
         "Follow the provided rubric guidelines and anchors strictly. "
+        "MANDATORY LANGUAGE CHECK: `reason_vi`, `translation_vi_excerpt`, and `summary_vi` MUST be written in natural Vietnamese "
+        "(only code blocks, LaTeX, URLs, standard CP terms, and original paper titles may stay untranslated). "
+        "If untranslated Chinese or English paragraphs remain, score `translation_summary_accuracy` and/or `presentation` <= 2 "
+        "and instruct the writer to rewrite completely in Vietnamese. "
         "Quote concrete evidence for every score below 4. "
         "Return ONLY valid JSON matching judge_output_schema."
     )

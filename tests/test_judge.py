@@ -393,3 +393,41 @@ def test_chinese_blog_pre_checks_and_tavily_discovery(monkeypatch: Any) -> None:
     }
     passed, failed = run_pre_checks(zh_sug, CATALOG, used_state, ps_index, solved, TOPIC_CFG, now=now)
     assert not passed and any(f["id"] == "blog_url_valid" for f in failed)
+
+
+def test_vietnamese_language_guard_and_rewrite() -> None:
+    from src.llm import ensure_vietnamese, is_vietnamese_text
+
+    # Proper Vietnamese (even with code block, LaTeX, URL, and short Chinese paper title) passes
+    good_vi = (
+        "Thuật toán Cat Tree (猫树) rất phù hợp với bạn vì tỷ lệ sai ở tag data structures đạt 60%. "
+        "Độ phức tạp truy vấn là $O(1)$ với tiền xử lý $O(n \\log n)$.\n"
+        "```cpp\nint query(int l, int r) { return 0; }\n```\n"
+        "Tham khảo thêm tại https://oi-wiki.org/ds/cat-tree/."
+    )
+    assert is_vietnamese_text(good_vi) is True
+
+    # Untranslated Chinese paragraph fails
+    bad_zh = "猫树是一种用于处理无修改区间查询的数据结构，它可以在离线或在线情况下以极快的速度回答静态区间问题，常用于优化分治查询。"
+    assert is_vietnamese_text(bad_zh) is False
+
+    # Pure English paragraph fails
+    bad_en = "This algorithm is recommended because your wrong answer rate on data structures is high and you should practice divide and conquer."
+    assert is_vietnamese_text(bad_en) is False
+
+    # ensure_vietnamese triggers a rewrite only when needed
+    class RewriteMockLLM(LLMClient):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(self, system_prompt: str, user_prompt: str, *, temperature: float = 0.2, json_mode: bool = False) -> str:
+            self.calls += 1
+            return "Đây là bản dịch tiếng Việt hoàn chỉnh cho thuật toán này."
+
+    mock = RewriteMockLLM()
+    assert ensure_vietnamese(mock, good_vi) == good_vi
+    assert mock.calls == 0
+
+    rewritten = ensure_vietnamese(mock, bad_zh, context_label="test")
+    assert mock.calls == 1
+    assert is_vietnamese_text(rewritten) is True

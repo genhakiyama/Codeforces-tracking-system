@@ -2,7 +2,7 @@
 
 An automated, self-contained Python pipeline that tracks a Codeforces profile (`Raiden_Shougun` by default), analyzes recent performance and weak tags, recommends new algorithms with unsolved practice problems and Vietnamese blog translations/summaries, judges every recommendation against a strict rubric, and persists results to Markdown reports, JSON state, and optional PostgreSQL.
 
-Designed to run at **$0 API cost** using a **7-model Groq + OpenRouter free-tier fallback chain**, and automated via **GitHub Actions**.
+Designed to run at **$0 API cost** using a **Qwen-first Groq + OpenRouter free-tier failover chain** (with optional **DeepSeek Platform** and **Tavily** Chinese blog research), and automated via **GitHub Actions**.
 
 ---
 
@@ -16,17 +16,19 @@ Codeforces API (cached in .cache/)
         │                 stagnation adjustment, focus_priority weak-tag ranking
         ▼
 [src/candidates.py]   ──► Filter catalog by dedupe (aliases), cooldown_days,
-        │                 status (learned/skipped), level overlap & weak-tag rank
+        │                 status (learned/skipped), level overlap; prioritize
+        │                 Chinese OI / IOI paper algorithms & weak-tag rank
         ▼
-[src/blogs.py]        ──► Discover & clean Codeforces tutorial blogs (or trusted docs)
-        │
+[src/blogs.py]        ──► Tavily Chinese CP blog research (OI-Wiki, Luogu, Zhihu,
+        │                 CNBlogs, CSDN) → Codeforces blogs → trusted docs
         ▼
 [src/llm.py]          ──► 8 deterministic code pre-checks (config/rubric.json)
-        │                 ──► Writer (reason, full VI translation, ≤300w summary)
+        │                 ──► Writer (data & paper-cited reason, full VI translation, ≤300w summary)
         │                 ──► Rubric Judge (5 weighted criteria, Python-computed score)
         │                 ──► Revise loop (up to 2 retries) → accept / drop
         ▼
 [src/report.py]       ──► Save full VI blog translations & daily Markdown report
+        │                 (with Paper/References section)
         │                 ──► Atomically update state/suggested_algorithms.json
         ▼
 [src/db.py] (optional)──► Persist run, accepted suggestions & drops to PostgreSQL
@@ -99,33 +101,36 @@ All deterministic calculations over submissions, rating history, and the problem
 - **`select_problems(...)`**: Filters out solved, unrated, and `*special`-tagged problems; expands the rating window by `fallback_step` up to `max_expansions` when problems are scarce; returns up to `problems_per_suggestion` problems sorted in rising difficulty order with formatted URLs.
 
 ### 3. `src/candidates.py` — Candidate Filtering & Ranking
-Selects eligible algorithms from `data/algorithms_catalog.json` before any LLM call.
+Selects eligible algorithms from `data/algorithms_catalog.json` (including Chinese OI / IOI National Training Team paper algorithms with `zh_name`, `origin: "chinese_paper"`, and `paper_ref` citations) before any LLM call.
 - **`norm(s)`**: Normalizes algorithm names and aliases (lowercase, collapsed whitespace).
 - **`suggested_keys(state, cooldown_days=90)`**: Computes the blocked set of canonical names and aliases:
   - Permanently blocks items with `status` in `{"learned", "skipped"}`.
   - Temporarily blocks items suggested within the last `cooldown_days` (default `90` days).
-- **`candidates(catalog, state, lo, hi, cooldown_days=90, focus_tags=None)`**: Removes blocked algorithms, checks level overlap (`level_min <= hi` and `level_max >= lo`), and ranks remaining candidates by highest-priority weak-tag match, multi-tag overlap count, and proximity to `lo`.
+- **`candidates(catalog, state, lo, hi, cooldown_days=90, focus_tags=None, prioritize_paper_algorithms=False)`**: Removes blocked algorithms, checks level overlap (`level_min <= hi` and `level_max >= lo`), and ranks remaining candidates by paper/Chinese-origin priority (when `candidate_filter.prioritize_paper_algorithms` is enabled in `config/topic.json`), highest-priority weak-tag match, multi-tag overlap count, and proximity to `lo`.
 
-### 4. `src/blogs.py` — Blog Discovery & HTML-to-Markdown Conversion
+### 4. `src/blogs.py` — Tavily Chinese Blog Research & HTML-to-Markdown Conversion
 Retrieves clean learning material for each candidate algorithm.
-- **`used_blog_ids(state)`**: Extracts all previously used Codeforces blog IDs from state.
+- **`used_blog_ids(state)` & `used_blog_urls(state)`**: Extracts previously used Codeforces blog IDs and non-Codeforces blog URLs from state to prevent duplicates.
 - **`html_to_markdown(html, base_url)`**: Uses `beautifulsoup4` to convert HTML into clean Markdown while preserving fenced code blocks (`<pre>`), inline code, headings, lists, normalized URLs, and Codeforces MathJax (`$$$...$$$` → `$...$`).
+- **`search_chinese_blog_with_tavily(algo, cf_client, state, topic_cfg)`**: Queries Tavily Search API (`TAVILY_API_KEY`) using the algorithm's Chinese name (`zh_name`) + English name across prioritized Chinese CP domains (`oi-wiki.org` → `luogu.com.cn` → `zhuanlan.zhihu.com` → `cnblogs.com` → `blog.csdn.net`), ranking by domain priority and relevance score.
 - **`discover_blog_for_algorithm(algo, cf_client, state, topic_cfg)`**:
-  - Checks `algo["blog_ids"]` first, skipping used IDs (`skip_used_blogs`), enforcing `min_blog_rating` (`>= 20`), and preferring `tutorial`-tagged posts.
-  - Falls back to trusted documentation domains (`cp-algorithms.com`, `usaco.guide`, `wiki.vnoi.info`, `codeforces.com`, `geeksforgeeks.org`) when no suitable blog is found (`is_fallback_doc: True`).
+  1. **Tavily Chinese CP blog research** (when `prioritize_chinese` and `tavily.enabled` are true and `TAVILY_API_KEY` is set).
+  2. **Codeforces blogs** from `algo["blog_ids"]`, skipping used IDs (`skip_used_blogs`), enforcing `min_blog_rating` (`>= 20`), and preferring `tutorial`-tagged posts.
+  3. **Trusted documentation fallback** (`oi-wiki.org`, `cp-algorithms.com`, `usaco.guide`, `wiki.vnoi.info`, etc.) when no suitable blog is found (`is_fallback_doc: True`).
 
 ### 5. `src/llm.py` — Multi-Model LLM Client, Writer & Rubric Judge
 Implements the OpenAI-compatible client, Vietnamese content generation, and deterministic + LLM rubric verification.
 - **`LLMClient` & `ProviderConfig`**:
-  - Supports a **7-model automatic failover chain** (Groq primary → OpenRouter free fallback) with exponential backoff retries per model and reused HTTP clients per `(base_url, api_key)`.
-  - **`chat(...)`** and **`chat_json(..., schema=...)`**: Enforces JSON mode, strips Markdown fences if present, validates output with `jsonschema`, and retries once on malformed JSON.
+  - Supports a **Qwen-first automatic failover chain**: **Groq free tier** (`qwen/qwen3.8-27b` → `openai/gpt-oss-120b` → `openai/gpt-oss-20b`) → **DeepSeek Platform** (optional, `deepseek-flash` → `deepseek-chat`) → **OpenRouter free tier** (`nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia/nemotron-3.5-lightning:free` → `google/gemma-4-31b-it:free` → `openrouter/free`).
+  - Disables hidden OpenAI SDK retries (`max_retries=0`) so `429` rate limits immediately swap to the next model with per-provider cooldown tracking (`Retry-After` / `"try again in Xs"`), and `400`/`401`/`402`/`403`/`404`/`413` errors fail over immediately without wasting retries.
+  - **`chat(...)`** and **`chat_json(..., schema=...)`**: Strips `<think>...</think>` reasoning blocks and Markdown fences, retries without `response_format` if a free endpoint rejects JSON mode, validates output with `jsonschema`, and retries once on malformed JSON.
 - **Writer functions**:
   - **`chunk_text(text, max_chars=6000)`**: Splits long blogs cleanly without breaking fenced code blocks.
-  - **`generate_reason(...)`**: Writes a data-backed Vietnamese explanation (`vì sao hợp với bạn`) citing exact metrics and the triggered focus rule.
-  - **`translate_blog(...)`**: Translates blog chunks to Vietnamese while keeping code blocks, LaTeX, URLs, and algorithm names untouched, with author & original link attribution at the top.
+  - **`generate_reason(...)`**: Writes a data-backed Vietnamese explanation (`vì sao hợp với bạn`) citing exact metrics, the triggered focus rule, and `paper_ref` (paper title, author, year) when present.
+  - **`translate_blog(...)`**: Translates Chinese or English blog chunks to Vietnamese while keeping code blocks, LaTeX, URLs, and standard CP algorithm names untouched, with author & original link attribution at the top.
   - **`summarize_blog(...)`**: Produces a ≤ 300-word Vietnamese summary with all 5 required sections (`Ý tưởng chính`, `Khi nào dùng`, `Độ phức tạp`, `Cách cài đặt (tóm tắt)`, `Lỗi thường gặp`).
 - **Judge & Revision Loop**:
-  - **`run_pre_checks(...)`**: Executes all **8 deterministic code pre-checks** from `config/rubric.json` (`in_catalog`, `no_duplicate`, `status_ok`, `level_overlap`, `problems_valid`, `problem_count`, `blog_url_valid`, `blog_content_retrieved`) before any LLM call.
+  - **`run_pre_checks(...)`**: Executes all **8 deterministic code pre-checks** from `config/rubric.json` (`in_catalog`, `no_duplicate`, `status_ok`, `level_overlap`, `problems_valid`, `problem_count`, `blog_url_valid` supporting Chinese blogs, Codeforces blogs, and trusted docs, plus `blog_content_retrieved`) before any LLM call.
   - **`compute_weighted_total(scores, rubric)` & `decide(...)`**: Computes `weighted_total` strictly in Python (`weighted_total_computed_by: "code"`), enforcing `accept_threshold >= 3.5` and `min_score_per_criterion >= 2`.
   - **`judge_suggestion(...)`**: Scores the 5 rubric criteria against `judge_output_schema` and overrides `weighted_total`/`decision` in Python.
   - **`write_and_judge_suggestion(...)`**: Runs pre-checks → Writer → Judge → Revise loop up to `max_retries_on_invalid: 2`, dropping and logging suggestions that still fail.
@@ -133,8 +138,8 @@ Implements the OpenAI-compatible client, Vietnamese content generation, and dete
 ### 6. `src/report.py` — Report Rendering & Atomic State Persistence
 Handles all filesystem outputs safely.
 - **`save_blog_translation(...)`**: Writes full Vietnamese translations to `reports/codeforces/blogs/{blog_id}_vi.md`.
-- **`render_daily_report(...)`**: Generates `reports/codeforces/{date}_{handle}.md` with progress summary, weak tags, accepted suggestions (reason, practice problems, original blog/doc metadata, Vietnamese summary, link to full translation), and dropped audit log.
-- **`update_state_atomic(...)`**: Updates `state/suggested_algorithms.json` via a temp file + `os.replace()` so interrupted runs never corrupt state.
+- **`render_daily_report(...)`**: Generates `reports/codeforces/{date}_{handle}.md` with progress summary, weak tags, accepted suggestions (Chinese name, **Nguồn gốc & Tài liệu tham khảo (Paper / References)**, reason, practice problems, Chinese/Codeforces blog metadata, Vietnamese summary, link to full translation), and dropped audit log.
+- **`update_state_atomic(...)`**: Updates `state/suggested_algorithms.json` (including `blog_ids` and `blog_urls`) via a temp file + `os.replace()` so interrupted runs never corrupt state.
 
 ### 7. `src/db.py` — Optional PostgreSQL Persistence
 Activated automatically whenever `DATABASE_URI` is set in `.env` or GitHub Secrets.
@@ -155,10 +160,10 @@ Activated automatically whenever `DATABASE_URI` is set in `.env` or GitHub Secre
   - `--skip-db`: Skip PostgreSQL even if `DATABASE_URI` is set
 
 ### 9. `tests/` & `pytest.ini` — Offline Unit Test Suite
-Fast (~0.04s), 100% offline `pytest` suite (12 tests) that gates GitHub Actions before any live run:
+Fast (~0.10s), 100% offline `pytest` suite (17 tests) that gates GitHub Actions before any live run:
 - **`tests/test_analysis.py`**: Verifies `solved_set`, `tag_stats`, `compute_window`, `resolve_band`, `lookback_metrics`, stagnation, `rank_focus_tags`, and `select_problems`.
-- **`tests/test_candidates.py`**: Verifies alias deduplication, `cooldown_days`, `learned`/`skipped` filtering, level overlap, and weak-tag ranking.
-- **`tests/test_judge.py`**: Verifies all 8 code pre-checks, Python-computed weighted scoring, `< 2` criterion veto, mocked Writer → Judge → Revise loop, and Groq → OpenRouter failover.
+- **`tests/test_candidates.py`**: Verifies alias deduplication, `cooldown_days`, `learned`/`skipped` filtering, level overlap, weak-tag ranking, and Chinese/paper algorithm prioritization.
+- **`tests/test_judge.py`**: Verifies all 8 code pre-checks (including Chinese blog URLs), Python-computed weighted scoring, `< 2` criterion veto, mocked Writer → Judge → Revise loop, Qwen-first provider ordering, immediate `404`/`429` failover with cooldowns, and Tavily Chinese blog ranking.
 - **`pytest.ini`**: Sets `pythonpath = .` and `testpaths = tests` so `pytest -v` resolves `src.*` imports reliably everywhere.
 
 ---
@@ -171,18 +176,30 @@ Fast (~0.04s), 100% offline `pytest` suite (12 tests) that gates GitHub Actions 
 ```
 
 ### 2. Configure `.env`
-Copy `.env.example` to `.env` and add your free API keys:
-- **Groq (Primary):** https://console.groq.com/keys
-- **OpenRouter (Fallback):** https://openrouter.ai/keys
+Copy `.env.example` to `.env` and add your API keys:
+- **Groq (Primary — Qwen first):** https://console.groq.com/keys
+- **OpenRouter (Fallback free tier):** https://openrouter.ai/keys
+- **Tavily (Optional — Chinese CP blog research):** https://app.tavily.com/
+- **DeepSeek Platform (Optional):** https://platform.deepseek.com/
 
 ```env
+# Primary: Groq Free Tier (Qwen prioritized first)
 LLM_API_KEY=gsk_your_groq_key
 LLM_BASE_URL=https://api.groq.com/openai/v1
-LLM_MODELS=llama-3.3-70b-versatile,qwen/qwen3-32b,llama-3.1-8b-instant
+LLM_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b
 
+# Optional Secondary: DeepSeek Platform (V4.1 Flash)
+# DEEPSEEK_API_KEY=sk-your_deepseek_key
+# DEEPSEEK_BASE_URL=https://api.deepseek.com
+# DEEPSEEK_MODELS=deepseek-flash,deepseek-chat
+
+# Fallback: OpenRouter Free Tier
 LLM_FALLBACK_API_KEY=sk-or-v1-your_openrouter_key
 LLM_FALLBACK_BASE_URL=https://openrouter.ai/api/v1
-LLM_FALLBACK_MODELS=qwen/qwen3-32b:free,meta-llama/llama-3.3-70b-instruct:free,deepseek/deepseek-chat-v3-0324:free,google/gemma-3-27b-it:free
+LLM_FALLBACK_MODELS=nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free,google/gemma-4-31b-it:free,openrouter/free
+
+# Optional: Tavily Search API for Chinese CP blogs (OI-Wiki, Luogu, Zhihu, CNBlogs, CSDN)
+# TAVILY_API_KEY=tvly-your_tavily_key
 
 # Optional PostgreSQL persistence
 # DATABASE_URI=postgresql://user:password@localhost:5432/autoloop
@@ -213,6 +230,8 @@ The workflow in [`.github/workflows/codeforces-tracker.yml`](.github/workflows/c
 - **Settings → Secrets and variables → Actions → Secrets**:
   - `LLM_API_KEY` *(Groq key)*
   - `LLM_FALLBACK_API_KEY` *(OpenRouter key)*
+  - `TAVILY_API_KEY` *(optional, for Chinese CP blog research)*
+  - `DEEPSEEK_API_KEY` *(optional, for DeepSeek Platform)*
   - `DATABASE_URI` *(optional, for cloud Postgres like Neon/Supabase)*
 - **Settings → Actions → General → Workflow permissions**:
   - Enable **Read and write permissions**.

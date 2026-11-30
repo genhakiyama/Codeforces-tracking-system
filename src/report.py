@@ -56,16 +56,16 @@ def render_daily_report(
     report_path = out_dir / template.format(date=date_str, handle=handle)
 
     lines: list[str] = [
-        f"# Codeforces Progress & Algorithm Suggestions — `{handle}` ({date_str})",
+        f"# Báo cáo tiến độ & Đề xuất thuật toán Codeforces — `{handle}` ({date_str})",
         "",
         "## Tổng quan tiến độ",
-        f"- **Handle:** [{handle}](https://codeforces.com/profile/{handle})",
-        f"- **Rating hiện tại:** {rating} (band: `{band_name}`)",
-        f"- **Cửa sổ độ khó:** {window[0]} – {window[1]}" + (" *(đã hạ do stagnation)*" if stagnant else ""),
+        f"- **Tài khoản:** [{handle}](https://codeforces.com/profile/{handle})",
+        f"- **Rating hiện tại:** {rating} (nhóm trình độ: `{band_name}`)",
+        f"- **Cửa sổ độ khó:** {window[0]} – {window[1]}" + (" *(đã hạ do chững tiến độ)*" if stagnant else ""),
         f"- **Số lần nộp bài ({metrics.get('lookback_hours', 48)}h qua):** {metrics.get('new_submissions', 0)}",
         f"- **Số bài AC:** {metrics.get('accepted_count', 0)}",
         f"- **Tỷ lệ WA:** {metrics.get('wrong_answer_rate', 0.0) * 100:.1f}%",
-        f"- **Rating bài AC trung bình:** {metrics.get('avg_problem_rating') or 'N/A'}",
+        f"- **Rating bài AC trung bình:** {metrics.get('avg_problem_rating') or 'Chưa có'}",
         f"- **Thay đổi rating:** {metrics.get('rating_change', 0):+d}",
         "",
     ]
@@ -74,9 +74,12 @@ def render_daily_report(
         lines.append("## Tag ưu tiên cần cải thiện")
         for ft in focus_tags[:8]:
             m = ft["metrics"]
-            detail = f"attempts={m.get('attempts', 0)}, wrong={m.get('wrong', 0)}, wa_rate={m.get('wa_rate', 0.0) * 100:.1f}%"
+            detail = (
+                f"số lần thử={m.get('attempts', 0)}, sai={m.get('wrong', 0)}, "
+                f"tỷ lệ WA={m.get('wa_rate', 0.0) * 100:.1f}%"
+            )
             if "days_since_last" in m:
-                detail += f", inactive={m['days_since_last']}d"
+                detail += f", chưa luyện={m['days_since_last']} ngày"
             lines.append(f"- **`{ft['tag']}`** ({ft['label']}): {detail}")
         lines.append("")
 
@@ -94,17 +97,18 @@ def render_daily_report(
             title_suffix = f" — `{sug['zh_name']}`" if sug.get("zh_name") else ""
             lines.append(f"### {idx}. {sug['algorithm']}{title_suffix}")
             if verdict.get("weighted_total") is not None:
-                lines.append(f"> Điểm giám khảo: **{verdict['weighted_total']:.2f} / 5.00** (`{verdict.get('decision', 'accept')}`)")
+                decision_vi = "Chấp nhận" if verdict.get("decision", "accept") == "accept" else "Loại"
+                lines.append(f"> Điểm giám khảo: **{verdict['weighted_total']:.2f} / 5.00** ({decision_vi})")
                 lines.append("")
 
             paper_ref = sug.get("paper_ref")
             if isinstance(paper_ref, dict) and paper_ref:
-                lines.append("#### Nguồn gốc & Tài liệu tham khảo (Paper / References)")
-                lines.append(f"- **Paper / Tài liệu:** {paper_ref.get('title', 'N/A')}")
-                lines.append(f"- **Tác giả:** {paper_ref.get('author', 'N/A')} ({paper_ref.get('year', 'N/A')})")
-                lines.append(f"- **Nguồn / Hội nghị:** {paper_ref.get('venue', 'N/A')}")
+                lines.append("#### Nguồn gốc & Tài liệu tham khảo")
+                lines.append(f"- **Bài báo / Tài liệu gốc:** {paper_ref.get('title', 'Không rõ')}")
+                lines.append(f"- **Tác giả:** {paper_ref.get('author', 'Không rõ')} ({paper_ref.get('year', 'Không rõ')})")
+                lines.append(f"- **Nguồn / Hội nghị:** {paper_ref.get('venue', 'Không rõ')}")
                 if paper_ref.get("url"):
-                    lines.append(f"- **Reference link:** {paper_ref['url']}")
+                    lines.append(f"- **Liên kết tham khảo:** {paper_ref['url']}")
                 lines.append("")
 
             lines.append("#### Vì sao hợp với bạn")
@@ -117,24 +121,24 @@ def render_daily_report(
                 tags_str = ", ".join(prob.get("tags", []))
                 lines.append(
                     f"- [{pid} — {prob.get('name', pid)}]({prob['url']}) "
-                    f"(Rating: **{prob.get('rating', 'N/A')}**, Tags: `{tags_str}`)"
+                    f"(Độ khó: **{prob.get('rating', 'N/A')}**, Thẻ: `{tags_str}`)"
                 )
             lines.append("")
 
             if blog.get("is_fallback_doc"):
                 lines.append("#### Tài liệu bổ sung (không có blog phù hợp)")
-                lines.append(f"- **Tiêu đề:** {blog.get('title', 'Reference')}")
-                lines.append(f"- **Link:** {blog.get('url', '')}")
+                lines.append(f"- **Tiêu đề:** {blog.get('title', 'Tài liệu tham khảo')}")
+                lines.append(f"- **Liên kết:** {blog.get('url', '')}")
             elif blog.get("source") == "chinese_blog":
                 lines.append("#### Blog thuật toán gốc (Trung Quốc)")
-                lines.append(f"- **Tiêu đề:** {blog.get('title', 'Untitled')}")
-                lines.append(f"- **Nguồn:** {blog.get('author', 'Chinese CP Blog')}")
-                lines.append(f"- **Link:** {blog.get('url', '')}")
+                lines.append(f"- **Tiêu đề:** {blog.get('title', 'Không tiêu đề')}")
+                lines.append(f"- **Nguồn:** {blog.get('author', 'Blog thuật toán Trung Quốc')}")
+                lines.append(f"- **Liên kết:** {blog.get('url', '')}")
             else:
                 lines.append("#### Blog Codeforces gốc")
-                lines.append(f"- **Tiêu đề:** {blog.get('title', 'Untitled')}")
-                lines.append(f"- **Tác giả:** {blog.get('author', 'Unknown')}")
-                lines.append(f"- **Link:** {blog.get('url', '')}")
+                lines.append(f"- **Tiêu đề:** {blog.get('title', 'Không tiêu đề')}")
+                lines.append(f"- **Tác giả:** {blog.get('author', 'Không rõ')}")
+                lines.append(f"- **Liên kết:** {blog.get('url', '')}")
             lines.append("")
 
             lines.append("#### Tóm tắt tiếng Việt")
