@@ -1,4 +1,4 @@
-"""LLM client (Groq Qwen-first -> DeepSeek -> OpenRouter failover), Vietnamese writer, and rubric judge."""
+"""LLM client (OpenRouter free tier primary + DeepSeek Platform fallback), Vietnamese writer, and rubric judge."""
 
 from __future__ import annotations
 
@@ -16,24 +16,22 @@ from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PRIMARY_BASE_URL = "https://api.groq.com/openai/v1"
-DEFAULT_PRIMARY_MODELS = [
-    "qwen/qwen3.8-27b",
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_OPENROUTER_MODELS = [
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "baidu/ernie-5.5-flash-preview:free",
+    "google/gemma-4-31b-it:free",
+    "openrouter/free",
 ]
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODELS = [
     "deepseek-flash",
     "deepseek-chat",
 ]
-DEFAULT_FALLBACK_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_FALLBACK_MODELS = [
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "nvidia/nemotron-3.5-lightning:free",
-    "google/gemma-4-31b-it:free",
-    "openrouter/free",
-]
+# Backwards-compatible aliases
+DEFAULT_FALLBACK_BASE_URL = DEFAULT_OPENROUTER_BASE_URL
+DEFAULT_FALLBACK_MODELS = DEFAULT_OPENROUTER_MODELS
 
 NON_RETRYABLE_STATUS_CODES = {400, 401, 402, 403, 404, 413}
 RATE_LIMIT_STATUS_CODES = {429}
@@ -83,7 +81,7 @@ class ProviderConfig:
 
 
 class LLMClient:
-    """OpenAI-compatible client with automatic primary (Groq) -> fallback (OpenRouter) failover."""
+    """OpenAI-compatible client with automatic OpenRouter (free) -> DeepSeek Platform failover."""
 
     def __init__(
         self,
@@ -96,8 +94,8 @@ class LLMClient:
         self.providers = providers if providers is not None else self._load_providers_from_env()
         if not self.providers:
             raise ValueError(
-                "No LLM provider configured. Set DEEPSEEK_API_KEY, LLM_API_KEY (Groq), "
-                "and/or LLM_FALLBACK_API_KEY (OpenRouter) in .env or environment variables."
+                "No LLM provider configured. Set OPENROUTER_API_KEY / LLM_FALLBACK_API_KEY "
+                "(OpenRouter) and/or DEEPSEEK_API_KEY in .env or environment variables."
             )
         self.timeout = timeout
         self.max_retries = max_retries
@@ -109,20 +107,36 @@ class LLMClient:
     def _load_providers_from_env() -> list[ProviderConfig]:
         providers: list[ProviderConfig] = []
 
-        primary_key = os.getenv("LLM_API_KEY", "").strip()
-        if primary_key:
-            primary_base = os.getenv("LLM_BASE_URL", DEFAULT_PRIMARY_BASE_URL).strip()
-            primary_models = _parse_model_list("LLM_MODELS", "LLM_MODEL", DEFAULT_PRIMARY_MODELS)
-            for idx, model in enumerate(primary_models, start=1):
+        # Primary: OpenRouter Free Tier (supports OPENROUTER_API_KEY or legacy LLM_FALLBACK_API_KEY)
+        openrouter_key = (
+            os.getenv("OPENROUTER_API_KEY", "").strip()
+            or os.getenv("LLM_FALLBACK_API_KEY", "").strip()
+        )
+        if openrouter_key:
+            openrouter_base = (
+                os.getenv("OPENROUTER_BASE_URL", "").strip()
+                or os.getenv("LLM_FALLBACK_BASE_URL", DEFAULT_OPENROUTER_BASE_URL).strip()
+            )
+            openrouter_models = _parse_model_list(
+                "OPENROUTER_MODELS",
+                "OPENROUTER_MODEL",
+                _parse_model_list("LLM_FALLBACK_MODELS", "LLM_FALLBACK_MODEL", DEFAULT_OPENROUTER_MODELS),
+            )
+            headers = None
+            if "openrouter.ai" in openrouter_base:
+                headers = {"X-Title": "AutoLoopAndJudging-CodeforcesTracker"}
+            for idx, model in enumerate(openrouter_models, start=1):
                 providers.append(
                     ProviderConfig(
-                        name=f"primary-{idx}",
-                        api_key=primary_key,
-                        base_url=primary_base,
+                        name=f"openrouter-{idx}",
+                        api_key=openrouter_key,
+                        base_url=openrouter_base,
                         model=model,
+                        extra_headers=headers,
                     )
                 )
 
+        # Fallback: DeepSeek Platform
         deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         if deepseek_key:
             deepseek_base = os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL).strip()
@@ -136,26 +150,6 @@ class LLMClient:
                         api_key=deepseek_key,
                         base_url=deepseek_base,
                         model=model,
-                    )
-                )
-
-        fallback_key = os.getenv("LLM_FALLBACK_API_KEY", "").strip()
-        if fallback_key:
-            fallback_base = os.getenv("LLM_FALLBACK_BASE_URL", DEFAULT_FALLBACK_BASE_URL).strip()
-            fallback_models = _parse_model_list(
-                "LLM_FALLBACK_MODELS", "LLM_FALLBACK_MODEL", DEFAULT_FALLBACK_MODELS
-            )
-            headers = None
-            if "openrouter.ai" in fallback_base:
-                headers = {"X-Title": "AutoLoopAndJudging-CodeforcesTracker"}
-            for idx, model in enumerate(fallback_models, start=1):
-                providers.append(
-                    ProviderConfig(
-                        name=f"fallback-{idx}",
-                        api_key=fallback_key,
-                        base_url=fallback_base,
-                        model=model,
-                        extra_headers=headers,
                     )
                 )
 

@@ -42,10 +42,8 @@ from src.db import TrackerDB, merge_states
 from src.llm import (
     DEFAULT_DEEPSEEK_BASE_URL,
     DEFAULT_DEEPSEEK_MODELS,
-    DEFAULT_FALLBACK_BASE_URL,
-    DEFAULT_FALLBACK_MODELS,
-    DEFAULT_PRIMARY_BASE_URL,
-    DEFAULT_PRIMARY_MODELS,
+    DEFAULT_OPENROUTER_BASE_URL,
+    DEFAULT_OPENROUTER_MODELS,
     LLMClient,
     ProviderConfig,
     run_pre_checks,
@@ -62,36 +60,26 @@ LLM_CONFIG: dict[str, Any] = {
     "max_retries_per_model": 2,
     "retry_base_delay_seconds": 2.0,
     "providers": [
-        # Primary: Groq Free Tier (Qwen prioritized first)
-        {
-            "name": "groq",
-            "api_key_env": "LLM_API_KEY",
-            "base_url_env": "LLM_BASE_URL",
-            "default_base_url": DEFAULT_PRIMARY_BASE_URL,
-            "models_env": "LLM_MODELS",
-            "model_env": "LLM_MODEL",
-            "default_models": list(DEFAULT_PRIMARY_MODELS),
-        },
-        # Secondary: DeepSeek Platform (OpenAI-compatible)
-        {
-            "name": "deepseek",
-            "api_key_env": "DEEPSEEK_API_KEY",
-            "base_url_env": "DEEPSEEK_BASE_URL",
-            "default_base_url": DEFAULT_DEEPSEEK_BASE_URL,
-            "models_env": "DEEPSEEK_MODELS",
-            "model_env": "DEEPSEEK_MODEL",
-            "default_models": list(DEFAULT_DEEPSEEK_MODELS),
-        },
-        # Fallback: OpenRouter Free Tier (OpenAI-compatible)
+        # Primary: OpenRouter Free Tier (OpenAI-compatible)
         {
             "name": "openrouter",
-            "api_key_env": "LLM_FALLBACK_API_KEY",
-            "base_url_env": "LLM_FALLBACK_BASE_URL",
-            "default_base_url": DEFAULT_FALLBACK_BASE_URL,
-            "models_env": "LLM_FALLBACK_MODELS",
-            "model_env": "LLM_FALLBACK_MODEL",
-            "default_models": list(DEFAULT_FALLBACK_MODELS),
+            "api_key_envs": ["OPENROUTER_API_KEY", "LLM_FALLBACK_API_KEY"],
+            "base_url_envs": ["OPENROUTER_BASE_URL", "LLM_FALLBACK_BASE_URL"],
+            "default_base_url": DEFAULT_OPENROUTER_BASE_URL,
+            "models_envs": ["OPENROUTER_MODELS", "LLM_FALLBACK_MODELS"],
+            "model_envs": ["OPENROUTER_MODEL", "LLM_FALLBACK_MODEL"],
+            "default_models": list(DEFAULT_OPENROUTER_MODELS),
             "extra_headers": {"X-Title": "AutoLoopAndJudging-CodeforcesTracker"},
+        },
+        # Fallback: DeepSeek Platform (OpenAI-compatible)
+        {
+            "name": "deepseek",
+            "api_key_envs": ["DEEPSEEK_API_KEY"],
+            "base_url_envs": ["DEEPSEEK_BASE_URL"],
+            "default_base_url": DEFAULT_DEEPSEEK_BASE_URL,
+            "models_envs": ["DEEPSEEK_MODELS"],
+            "model_envs": ["DEEPSEEK_MODEL"],
+            "default_models": list(DEFAULT_DEEPSEEK_MODELS),
         },
     ],
 }
@@ -135,17 +123,30 @@ def setup_logging(log_file: Path) -> None:
     root.addHandler(fh)
 
 
+def _first_env(names: list[str], default: str = "") -> str:
+    for name in names:
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+    return default
+
+
 def build_llm_client(cfg: dict[str, Any]) -> LLMClient:
     """Construct LLMClient from the code-controlled LLM_CONFIG block above."""
     provider_configs: list[ProviderConfig] = []
 
     for spec in cfg["providers"]:
-        api_key = os.getenv(spec["api_key_env"], "").strip()
+        api_key = _first_env(spec.get("api_key_envs") or [spec["api_key_env"]])
         if not api_key:
             continue
-        base_url = os.getenv(spec["base_url_env"], spec["default_base_url"]).strip()
-        raw_models = os.getenv(spec["models_env"], "").strip()
-        single_model = os.getenv(spec.get("model_env", ""), "").strip() if spec.get("model_env") else ""
+        base_url = _first_env(
+            spec.get("base_url_envs") or [spec["base_url_env"]],
+            spec["default_base_url"],
+        )
+        raw_models = _first_env(spec.get("models_envs") or [spec["models_env"]])
+        single_model = _first_env(
+            spec.get("model_envs") or ([spec["model_env"]] if spec.get("model_env") else [])
+        )
         if raw_models:
             models = [m.strip() for m in raw_models.split(",") if m.strip()]
         elif single_model:

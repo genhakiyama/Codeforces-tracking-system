@@ -314,20 +314,24 @@ def test_llm_client_immediate_swap_and_cooldown_on_429() -> None:
     ]
 
 
-def test_load_providers_places_qwen_first(monkeypatch: Any) -> None:
-    monkeypatch.setenv("LLM_API_KEY", "groq-test-key")
-    monkeypatch.delenv("LLM_MODELS", raising=False)
-    monkeypatch.delenv("LLM_MODEL", raising=False)
+def test_load_providers_openrouter_primary_and_deepseek_fallback(monkeypatch: Any) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+    monkeypatch.delenv("OPENROUTER_MODELS", raising=False)
+    monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+    monkeypatch.delenv("LLM_FALLBACK_MODELS", raising=False)
+    monkeypatch.delenv("LLM_FALLBACK_MODEL", raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
     monkeypatch.delenv("DEEPSEEK_MODELS", raising=False)
     monkeypatch.delenv("DEEPSEEK_MODEL", raising=False)
-    monkeypatch.setenv("LLM_FALLBACK_API_KEY", "or-test-key")
 
     providers = LLMClient._load_providers_from_env()
     names = [p.name for p in providers]
-    assert names[0] == "primary-1"
-    assert providers[0].model == "qwen/qwen3.8-27b"
-    assert names.index("primary-1") < names.index("deepseek-1") < names.index("fallback-1")
+    assert names[0] == "openrouter-1"
+    assert providers[0].base_url == "https://openrouter.ai/api/v1"
+    assert providers[0].model == "nvidia/nemotron-3-ultra-550b-a55b:free"
+    assert names.index("openrouter-1") < names.index("deepseek-1")
+    # Groq should no longer be loaded
+    assert all("groq.com" not in p.base_url for p in providers)
 
 
 def test_chinese_blog_pre_checks_and_tavily_discovery(monkeypatch: Any) -> None:

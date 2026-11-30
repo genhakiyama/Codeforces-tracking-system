@@ -2,7 +2,7 @@
 
 An automated, self-contained Python pipeline that tracks a Codeforces profile (`Raiden_Shougun` by default), analyzes recent performance and weak tags, recommends new algorithms with unsolved practice problems and Vietnamese blog translations/summaries, judges every recommendation against a strict rubric, and persists results to Markdown reports, JSON state, and optional PostgreSQL.
 
-Designed to run at **$0 API cost** using a **Qwen-first Groq + OpenRouter free-tier failover chain** (with optional **DeepSeek Platform** and **Tavily** Chinese blog research), and automated via **GitHub Actions**.
+Designed to run at **$0 API cost** using an **OpenRouter free-tier failover chain** (with optional **DeepSeek Platform** fallback and **Tavily** Chinese blog research), and automated via **GitHub Actions**.
 
 ---
 
@@ -121,7 +121,7 @@ Retrieves clean learning material for each candidate algorithm.
 ### 5. `src/llm.py` — Multi-Model LLM Client, Writer & Rubric Judge
 Implements the OpenAI-compatible client, Vietnamese content generation, and deterministic + LLM rubric verification.
 - **`LLMClient` & `ProviderConfig`**:
-  - Supports a **Qwen-first automatic failover chain**: **Groq free tier** (`qwen/qwen3.8-27b` → `openai/gpt-oss-120b` → `openai/gpt-oss-20b`) → **DeepSeek Platform** (optional, `deepseek-flash` → `deepseek-chat`) → **OpenRouter free tier** (`nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia/nemotron-3.5-lightning:free` → `google/gemma-4-31b-it:free` → `openrouter/free`).
+  - Supports an automatic failover chain: **OpenRouter free tier** (`nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia/nemotron-3.5-lightning:free` → `baidu/ernie-5.5-flash-preview:free` → `google/gemma-4-31b-it:free` → `openrouter/free`) → **DeepSeek Platform** (optional, `deepseek-flash` → `deepseek-chat`).
   - Disables hidden OpenAI SDK retries (`max_retries=0`) so `429` rate limits immediately swap to the next model with per-provider cooldown tracking (`Retry-After` / `"try again in Xs"`), and `400`/`401`/`402`/`403`/`404`/`413` errors fail over immediately without wasting retries.
   - **`chat(...)`** and **`chat_json(..., schema=...)`**: Strips `<think>...</think>` reasoning blocks and Markdown fences, retries without `response_format` if a free endpoint rejects JSON mode, validates output with `jsonschema`, and retries once on malformed JSON.
 - **Writer functions**:
@@ -177,26 +177,19 @@ Fast (~0.10s), 100% offline `pytest` suite (17 tests) that gates GitHub Actions 
 
 ### 2. Configure `.env`
 Copy `.env.example` to `.env` and add your API keys:
-- **Groq (Primary — Qwen first):** https://console.groq.com/keys
-- **OpenRouter (Fallback free tier):** https://openrouter.ai/keys
+- **OpenRouter (Primary — free tier):** https://openrouter.ai/keys
 - **Tavily (Optional — Chinese CP blog research):** https://app.tavily.com/
-- **DeepSeek Platform (Optional):** https://platform.deepseek.com/
+- **DeepSeek Platform (Optional fallback):** https://platform.deepseek.com/
 
 ```env
-# Primary: Groq Free Tier (Qwen prioritized first)
-LLM_API_KEY=gsk_your_groq_key
-LLM_BASE_URL=https://api.groq.com/openai/v1
-LLM_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b
+# Primary: OpenRouter Free Tier (OPENROUTER_API_KEY or legacy LLM_FALLBACK_API_KEY)
+OPENROUTER_API_KEY=sk-or-v1-your_openrouter_key
+OPENROUTER_MODELS=nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free,baidu/ernie-5.5-flash-preview:free,google/gemma-4-31b-it:free,openrouter/free
 
-# Optional Secondary: DeepSeek Platform (V4.1 Flash)
+# Optional Fallback: DeepSeek Platform (V4.1 Flash)
 # DEEPSEEK_API_KEY=sk-your_deepseek_key
 # DEEPSEEK_BASE_URL=https://api.deepseek.com
 # DEEPSEEK_MODELS=deepseek-flash,deepseek-chat
-
-# Fallback: OpenRouter Free Tier
-LLM_FALLBACK_API_KEY=sk-or-v1-your_openrouter_key
-LLM_FALLBACK_BASE_URL=https://openrouter.ai/api/v1
-LLM_FALLBACK_MODELS=nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free,google/gemma-4-31b-it:free,openrouter/free
 
 # Optional: Tavily Search API for Chinese CP blogs (OI-Wiki, Luogu, Zhihu, CNBlogs, CSDN)
 # TAVILY_API_KEY=tvly-your_tavily_key
@@ -228,10 +221,9 @@ The workflow in [`.github/workflows/codeforces-tracker.yml`](.github/workflows/c
 
 ### Repository Setup Checklist
 - **Settings → Secrets and variables → Actions → Secrets**:
-  - `LLM_API_KEY` *(Groq key)*
-  - `LLM_FALLBACK_API_KEY` *(OpenRouter key)*
+  - `OPENROUTER_API_KEY` *(or `LLM_FALLBACK_API_KEY` — OpenRouter key)*
   - `TAVILY_API_KEY` *(optional, for Chinese CP blog research)*
-  - `DEEPSEEK_API_KEY` *(optional, for DeepSeek Platform)*
+  - `DEEPSEEK_API_KEY` *(optional, for DeepSeek Platform fallback)*
   - `DATABASE_URI` *(optional, for cloud Postgres like Neon/Supabase)*
 - **Settings → Actions → General → Workflow permissions**:
   - Enable **Read and write permissions**.
