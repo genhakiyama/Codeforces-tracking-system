@@ -1,0 +1,19 @@
+{
+    "mcpServers" : {
+        "playwright" : {
+            "command": "./node_modules/.bin/playwright-mcp",
+            "args": [],
+            "env": {
+                "PLAYWRIGHT_BROWSERS_PATH": "0"
+            }
+        } , 
+
+        "postgres" : {
+            "command": "./.venv/bin/postgres-mcp",
+            "args": ["--access-mode=restricted"],
+            "env": {
+                "DATABASE_URI": "${DATABASE_URI}"
+            }
+        }
+    }
+}

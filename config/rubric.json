@@ -1,0 +1,241 @@
+{
+  "rubric_id": "codeforces-tracker-judge",
+  "version": "1.0",
+  "description": "Machine-readable judge rubric for the Codeforces tracker. Mirrors rubric.md and criteria.md.",
+  "score_scale": {
+    "min": 0,
+    "max": 5,
+    "meaning": {
+      "5": "Excellent. Fully meets the criterion, no issues",
+      "4": "Good. Minor issues that do not affect usefulness",
+      "3": "Acceptable. Noticeable gaps, still usable",
+      "2": "Weak. Significant problems, needs revision",
+      "1": "Poor. Mostly fails the criterion",
+      "0": "Fails completely or contains fabricated content"
+    }
+  },
+  "decision": {
+    "accept_threshold": 3.5,
+    "min_score_per_criterion": 2,
+    "max_retries_on_invalid": 2,
+    "rules": [
+      "If any pre-check fails, reject without scoring",
+      "If weighted_total >= accept_threshold and no criterion is below min_score_per_criterion, decision is accept",
+      "Otherwise decision is revise until max_retries_on_invalid is used up",
+      "After the retries are used up, decision is drop and the reason is logged"
+    ],
+    "weighted_total_computed_by": "code"
+  },
+  "pre_checks": [
+    {
+      "id": "in_catalog",
+      "description": "Algorithm name exists in data/algorithms_catalog.json",
+      "verified_by": "code"
+    },
+    {
+      "id": "no_duplicate",
+      "description": "No match with state/suggested_algorithms.json by name or aliases; cooldown_days respected",
+      "verified_by": "code"
+    },
+    {
+      "id": "status_ok",
+      "description": "Algorithm status is not learned or skipped",
+      "verified_by": "code"
+    },
+    {
+      "id": "level_overlap",
+      "description": "Algorithm level_min-level_max overlaps problem_rating_bounds",
+      "verified_by": "code"
+    },
+    {
+      "id": "problems_valid",
+      "description": "Every problem exists in the problemset, has a rating, has no *special tag, and is unsolved by the user",
+      "verified_by": "code"
+    },
+    {
+      "id": "problem_count",
+      "description": "At least min_problems_per_suggestion problems found",
+      "verified_by": "code"
+    },
+    {
+      "id": "blog_url_valid",
+      "description": "Blog URL matches codeforces.com/blog/entry/{id} and the blog was not used before",
+      "verified_by": "code"
+    },
+    {
+      "id": "blog_content_retrieved",
+      "description": "Blog text content was retrieved successfully",
+      "verified_by": "code"
+    }
+  ],
+  "criteria": [
+    {
+      "id": "fit_with_weaknesses",
+      "name": "Fit with the user's weaknesses",
+      "weight": 0.3,
+      "evaluates": "The stated reason, the supplied tag statistics, and the focus rule that triggered the choice",
+      "anchors": {
+        "5": "Reason cites exact figures from the data, names the matching focus rule, and the algorithm directly addresses that tag",
+        "4": "Figures are correct and relevant, but the link between the tag and the algorithm is only partly explained",
+        "3": "Reason is correct but vague, for example mentions the tag without figures",
+        "2": "Reason is generic or only loosely related to the user's weak tags",
+        "1": "Reason does not match the data",
+        "0": "Reason contains numbers that are not in the provided data"
+      },
+      "bonus_signals": [
+        "Covers more than one weak tag",
+        "Is a prerequisite for other unlearned algorithms"
+      ]
+    },
+    {
+      "id": "difficulty_fit",
+      "name": "Difficulty fit",
+      "weight": 0.2,
+      "evaluates": "Problem ratings against the window and rating bounds, and the order of the problems",
+      "anchors": {
+        "5": "All problems inside the window, ratings rise gradually, and each problem clearly exercises the algorithm",
+        "4": "All inside the window, minor issue with ordering or one problem only loosely tied to the algorithm",
+        "3": "Window was expanded to find problems, or fewer than the target count, but still valid",
+        "2": "Problems are valid but several do not exercise the algorithm, or the ratings jump unevenly",
+        "1": "Most problems are weakly related to the algorithm",
+        "0": "A problem lies outside the bounds or is already solved"
+      }
+    },
+    {
+      "id": "blog_quality",
+      "name": "Blog quality",
+      "weight": 0.2,
+      "evaluates": "Relevance, depth and usefulness of the blog for learning",
+      "anchors": {
+        "5": "Dedicated tutorial on the algorithm: explains the idea, complexity, examples and code, and ideally lists practice problems",
+        "4": "Clear and on topic, missing one of: examples, code or problems",
+        "3": "On topic but shallow, or covers the algorithm as one part of a broader post",
+        "2": "Only partly relevant, or heavily outdated",
+        "1": "Barely mentions the algorithm",
+        "0": "Unrelated to the algorithm"
+      },
+      "notes": [
+        "If fallback documentation was used instead of a blog, use the same anchors",
+        "Cap the score at 4 for fallback documentation unless it is a dedicated, high-quality tutorial"
+      ]
+    },
+    {
+      "id": "translation_summary_accuracy",
+      "name": "Translation and summary accuracy",
+      "weight": 0.2,
+      "evaluates": "The Vietnamese translation and summary compared with the original text",
+      "anchors": {
+        "5": "Meaning fully preserved, code, LaTeX and URLs untouched, terminology consistent, complexities and conditions exact, summary has all required sections and stays within the word limit",
+        "4": "One or two small wording issues, no change of meaning",
+        "3": "Some awkward phrasing or one section thin, still faithful",
+        "2": "One factual deviation, for example a wrong complexity, or a missing summary section",
+        "1": "Several deviations, or summary exceeds the length limit by a lot",
+        "0": "Fabricated content, altered code or formulas, or missing attribution"
+      },
+      "checklist": [
+        "Author name and original link are at the top of the translation",
+        "Code blocks, LaTeX, URLs, algorithm names and variable names are unchanged",
+        "Complexities, constants and boundary conditions match the source",
+        "Summary contains: main idea, when to use, complexity, implementation (brief), common mistakes",
+        "Sections the blog does not cover say 'The blog does not mention this' instead of inventing content",
+        "Summary is at most 300 words"
+      ],
+      "automatic_zero_if": [
+        "Attribution is missing",
+        "Any fabricated content is present"
+      ]
+    },
+    {
+      "id": "presentation",
+      "name": "Presentation",
+      "weight": 0.1,
+      "evaluates": "Completeness of the output items, structure and working links",
+      "anchors": {
+        "5": "All required output items present, clean structure, links work, easy to scan",
+        "4": "Complete, minor formatting issues",
+        "3": "One optional item missing or layout cluttered",
+        "2": "A required item missing, for example no blog link",
+        "1": "Hard to follow",
+        "0": "Output unusable"
+      }
+    }
+  ],
+  "judge_output_schema": {
+    "type": "object",
+    "required": [
+      "algorithm",
+      "scores",
+      "weighted_total",
+      "decision",
+      "issues",
+      "revision_instructions"
+    ],
+    "properties": {
+      "algorithm": {
+        "type": "string"
+      },
+      "scores": {
+        "type": "object",
+        "required": [
+          "fit_with_weaknesses",
+          "difficulty_fit",
+          "blog_quality",
+          "translation_summary_accuracy",
+          "presentation"
+        ],
+        "additionalProperties": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5
+        }
+      },
+      "weighted_total": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 5
+      },
+      "decision": {
+        "type": "string",
+        "enum": [
+          "accept",
+          "revise",
+          "drop"
+        ]
+      },
+      "issues": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "criterion",
+            "note"
+          ],
+          "properties": {
+            "criterion": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string",
+              "description": "Must point to concrete evidence such as a quote or a value"
+            }
+          }
+        }
+      },
+      "revision_instructions": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Required when decision is revise. Each instruction must be specific and actionable"
+      }
+    }
+  },
+  "guidelines": [
+    "Judge only what is in front of you and do not assume a blog or problem is good because it is well known",
+    "Quote or point to evidence for every score below 4",
+    "Do not reward length",
+    "Do not average away a serious problem: the minimum score per criterion exists for this reason",
+    "When unsure between two scores, pick the lower one and explain why",
+    "Never fix content yourself: report issues and let the writer revise"
+  ]
+}

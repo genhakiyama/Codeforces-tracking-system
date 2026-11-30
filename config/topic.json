@@ -1,0 +1,238 @@
+{
+  "topic_id": "codeforces-tracker",
+  "topic_name": "Codeforces Progress & Algorithm Suggestions",
+  "description": "Theo dõi hoạt động tài khoản Codeforces và đề xuất thuật toán mới chưa từng đề xuất, tự điều chỉnh theo rating.",
+  "handle": "Raiden_Shougun",
+  "language": "vi",
+
+  "schedule": {
+    "cron": "0 8 * * *",
+    "timezone": "Asia/Ho_Chi_Minh"
+  },
+
+  "tracking": {
+    "lookback_hours": 48,
+    "data_sources": [
+      {
+        "name": "Codeforces User Info",
+        "url": "https://codeforces.com/api/user.info?handles={handle}"
+      },
+      {
+        "name": "Codeforces User Status",
+        "url": "https://codeforces.com/api/user.status?handle={handle}&from={from}&count={count}",
+        "paginate": true,
+        "page_size": 500,
+        "max_pages": 10
+      },
+      {
+        "name": "Codeforces User Rating",
+        "url": "https://codeforces.com/api/user.rating?handle={handle}"
+      },
+      {
+        "name": "Codeforces Problemset",
+        "url": "https://codeforces.com/api/problemset.problems"
+      }
+    ],
+    "metrics": [
+      "new_submissions",
+      "accepted_count",
+      "wrong_answer_rate",
+      "tag_distribution",
+      "avg_problem_rating",
+      "rating_change"
+    ],
+    "ignore_verdicts_for_wa_rate": [
+      "COMPILATION_ERROR",
+      "SKIPPED",
+      "TESTING",
+      "CHALLENGED"
+    ]
+  },
+
+  "adaptive": {
+    "enabled": true,
+    "rating_source": "user.info.rating",
+    "fallback_rating": 800,
+    "recheck_each_run": true,
+    "window_source": "suggestion.difficulty_tiers",
+    "bands": [
+      { "name": "newbie",     "min": 0,    "max": 1199 },
+      { "name": "pupil",      "min": 1200, "max": 1399 },
+      { "name": "specialist", "min": 1400, "max": 1599 },
+      { "name": "expert",     "min": 1600, "max": 1899 },
+      { "name": "candidate",  "min": 1900, "max": 4000 }
+    ],
+    "stagnation": {
+      "enabled": true,
+      "no_progress_days": 30,
+      "action": "lower_window_by_100"
+    },
+    "log_band_changes": true
+  },
+
+  "suggestion": {
+    "max_new_per_run": 2,
+    "problems_per_suggestion": 3,
+    "min_problems_per_suggestion": 1,
+    "catalog_file": "data/algorithms_catalog.json",
+    "problem_url_template": "https://codeforces.com/problemset/problem/{contestId}/{index}",
+    "tag_source": "problemset.problems[].tags",
+
+    "active_tier": "tier_3",
+    "difficulty_tiers": {
+      "tier_1": {
+        "label": "Vừa sức / Củng cố",
+        "min_offset": 0,
+        "max_offset": 200,
+        "fallback_step": 100,
+        "max_expansions": 2
+      },
+      "tier_2": {
+        "label": "Vượt cấp",
+        "min_offset": 300,
+        "max_offset": 1000,
+        "fallback_step": 100,
+        "max_expansions": 2
+      },
+      "tier_3": {
+        "label": "Mức 3 — Bứt phá theo rating hiện tại",
+        "min_offset": 200,
+        "max_offset": 500,
+        "min_problem_rating": 2000,
+        "max_problem_rating": 3500,
+        "fallback_step": 100,
+        "max_expansions": 2
+      }
+    },
+    "problem_rating_bounds": {
+      "min": 2000,
+      "max": 3500,
+      "on_window_outside_bounds": "use_bounds"
+    },
+
+    "focus_priority": [
+      {
+        "rule": "high_wa_rate",
+        "label": "tag có tỷ lệ sai cao",
+        "min_attempts": 3,
+        "wa_threshold": 0.4
+      },
+      {
+        "rule": "never_tried",
+        "label": "tag chưa từng thử"
+      },
+      {
+        "rule": "stale_tag",
+        "label": "tag ít luyện gần đây",
+        "inactive_days": 30
+      }
+    ],
+
+    "candidate_filter": {
+      "use_catalog_level": true,
+      "level_min_field": "level_min",
+      "level_max_field": "level_max"
+    },
+    "problem_filter": {
+      "exclude_solved": true,
+      "exclude_attempted_unsolved": false,
+      "require_rating": true,
+      "exclude_tags": ["*special"]
+    },
+
+    "dedupe": {
+      "state_file": "state/suggested_algorithms.json",
+      "match_by": ["canonical_name", "aliases"],
+      "cooldown_days": 90,
+      "validate_with_code": true,
+      "track_blog_ids": true
+    },
+
+    "learning_material": {
+      "primary": "codeforces_blog",
+      "blog": {
+        "enabled": true,
+        "api_url": "https://codeforces.com/api/blogEntry.view?blogEntryId={blog_id}",
+        "url_template": "https://codeforces.com/blog/entry/{blog_id}",
+        "discovery": [
+          { "method": "catalog_blog_ids", "field": "blog_ids" },
+          {
+            "method": "web_search",
+            "query_template": "site:codeforces.com/blog/entry {algorithm} tutorial",
+            "max_results": 10
+          }
+        ],
+        "selection": {
+          "prefer_tags": ["tutorial"],
+          "min_blog_rating": 20,
+          "max_candidates_to_judge": 5,
+          "llm_judge_relevance": true
+        },
+        "max_blogs_per_suggestion": 1,
+        "skip_used_blogs": true
+      },
+      "translation": {
+        "enabled": true,
+        "target_language": "vi",
+        "mode": "full",
+        "chunk_chars": 6000,
+        "keep_untranslated": ["code_blocks", "latex", "urls", "algorithm_names"],
+        "keep_english_terms": true,
+        "include_original_link": true,
+        "include_author": true,
+        "save_to": "reports/codeforces/blogs/",
+        "filename_template": "{blog_id}_vi.md"
+      },
+      "summary": {
+        "enabled": true,
+        "language": "vi",
+        "max_words": 300,
+        "sections": [
+          "Ý tưởng chính",
+          "Khi nào dùng",
+          "Độ phức tạp",
+          "Cách cài đặt (tóm tắt)",
+          "Lỗi thường gặp"
+        ]
+      },
+      "fallback": {
+        "when": "no_suitable_blog",
+        "use_trusted_doc_domains": true
+      }
+    },
+    "trusted_doc_domains": [
+      "cp-algorithms.com",
+      "usaco.guide",
+      "wiki.vnoi.info",
+      "codeforces.com",
+      "geeksforgeeks.org"
+    ],
+    "output_per_suggestion": [
+      "tên thuật toán",
+      "vì sao hợp với bạn (dựa trên dữ liệu)",
+      "bài luyện tập chưa làm kèm link",
+      "blog Codeforces gốc (tiêu đề, tác giả, link)",
+      "bản tóm tắt tiếng Việt",
+      "bản dịch tiếng Việt (lưu file riêng, báo cáo chỉ gắn link)",
+      "tài liệu bổ sung (khi không có blog phù hợp)"
+    ]
+  },
+
+  "runtime": {
+    "request_delay_seconds": 2,
+    "timeout_seconds": 20,
+    "max_retries": 3,
+    "cache": {
+      "problemset_ttl_hours": 24,
+      "problemset_cache_file": ".cache/problemset.json",
+      "blogs_cache_dir": ".cache/blogs/"
+    },
+    "log_file": "logs/codeforces_tracker.log"
+  },
+
+  "output": {
+    "format": "markdown",
+    "save_to": "reports/codeforces/",
+    "filename_template": "{date}_{handle}.md"
+  }
+}
