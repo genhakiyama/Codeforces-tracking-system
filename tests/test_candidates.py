@@ -100,3 +100,34 @@ def test_candidates_ranked_by_focus_tag_priority() -> None:
     # Digit DP matches both 'dp' and 'math' -> ahead of Interval DP (only 'dp')
     assert names[1] == "Digit DP"
     assert names[2] == "Interval DP"
+
+
+def test_candidates_prioritize_paper_algorithms() -> None:
+    now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    empty_state = {"handle": "Raiden_Shougun", "suggested": []}
+    catalog = [
+        *SAMPLE_CATALOG,
+        {
+            "name": "Cat Tree (Divide & Conquer Sparse Table)",
+            "zh_name": "猫树",
+            "origin": "chinese_paper",
+            "paper_ref": {"title": "猫树", "author": "immortalCO", "year": 2018, "venue": "Chinese OI", "url": "https://oi-wiki.org/ds/cat-tree/"},
+            "aliases": ["cat tree"],
+            "tags": ["data structures"],
+            "level_min": 2100,
+            "level_max": 2800,
+            "blog_ids": [],
+        },
+    ]
+    focus_tags = [{"tag": "flows", "rule": "high_wa_rate", "label": "high wa", "metrics": {}}]
+
+    res = candidates(
+        catalog,
+        empty_state,
+        lo=2000,
+        hi=2600,
+        focus_tags=focus_tags,
+        prioritize_paper_algorithms=True,
+        now=now,
+    )
+    assert res[0]["name"] == "Cat Tree (Divide & Conquer Sparse Table)"

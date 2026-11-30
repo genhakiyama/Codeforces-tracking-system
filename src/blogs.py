@@ -1,17 +1,27 @@
-"""Codeforces blog discovery, filtering, HTML-to-Markdown extraction, and trusted-doc fallback."""
+"""Blog discovery (Tavily Chinese CP blog research -> Codeforces blogs -> trusted docs) and HTML-to-Markdown extraction."""
 
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
+import requests
 from bs4 import BeautifulSoup, NavigableString, Tag
 
 logger = logging.getLogger(__name__)
 
 CODEFORCES_BASE = "https://codeforces.com"
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+DEFAULT_CHINESE_BLOG_DOMAINS = [
+    "oi-wiki.org",
+    "luogu.com.cn",
+    "zhuanlan.zhihu.com",
+    "cnblogs.com",
+    "blog.csdn.net",
+]
 
 
 def used_blog_ids(state: dict[str, Any]) -> set[int]:
@@ -23,6 +33,16 @@ def used_blog_ids(state: dict[str, Any]) -> set[int]:
                 used.add(int(bid))
             except (TypeError, ValueError):
                 continue
+    return used
+
+
+def used_blog_urls(state: dict[str, Any]) -> set[str]:
+    """Extract all non-Codeforces blog URLs already recorded in state."""
+    used: set[str] = set()
+    for item in state.get("suggested", []):
+        for u in item.get("blog_urls", []):
+            if isinstance(u, str) and u.strip():
+                used.add(u.strip().rstrip("/"))
     return used
 
 
@@ -124,18 +144,155 @@ def _fallback_doc_urls(algo: dict[str, Any], trusted_domains: list[str]) -> list
     return urls
 
 
+def _domain_rank(url: str, domains: list[str]) -> int:
+    """Return index of matching preferred domain (lower is higher priority), or len(domains)."""
+    host = (urlparse(url).netloc or "").lower()
+    for idx, d in enumerate(domains):
+        if d.lower() in host:
+            return idx
+    return len(domains)
+
+
+def _clean_tavily_content(raw: str, url: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    # If Tavily returned raw HTML, convert it cleanly to Markdown
+    if "<html" in text.lower() or "<div" in text.lower() or "<p>" in text.lower():
+        return html_to_markdown(text, base_url=url)
+    text = _normalize_cf_latex(text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def search_chinese_blog_with_tavily(
+    algo: dict[str, Any],
+    cf_client: Any,
+    state: dict[str, Any],
+    topic_cfg: dict[str, Any],
+    *,
+    api_key: str | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any] | None:
+    """Research and retrieve the best Chinese CP tutorial blog via Tavily Search API."""
+    key = (api_key if api_key is not None else os.getenv("TAVILY_API_KEY", "")).strip()
+    if not key:
+        logger.debug("TAVILY_API_KEY not set; skipping Tavily Chinese blog research.")
+        return None
+
+    blog_cfg = topic_cfg["suggestion"]["learning_material"]["blog"]
+    tavily_cfg = blog_cfg.get("tavily", {})
+    if not tavily_cfg.get("enabled", True):
+        return None
+
+    chinese_domains = blog_cfg.get("chinese_domains") or DEFAULT_CHINESE_BLOG_DOMAINS
+    skip_used = bool(blog_cfg.get("skip_used_blogs", True))
+    used_urls = used_blog_urls(state) if skip_used else set()
+
+    # Build query template from discovery config or default (use Chinese name if available)
+    query_template = "{algorithm} 算法 详解 模板"
+    for item in blog_cfg.get("discovery", []):
+        if item.get("method") == "tavily_chinese_search" and item.get("query_template"):
+            query_template = item["query_template"]
+            break
+    algo_query_name = f"{algo['zh_name']} {algo['name']}" if algo.get("zh_name") else algo["name"]
+    query = query_template.format(algorithm=algo_query_name)
+
+    payload: dict[str, Any] = {
+        "api_key": key,
+        "query": query,
+        "search_depth": tavily_cfg.get("search_depth", "advanced"),
+        "max_results": int(tavily_cfg.get("max_results", 5)),
+        "include_domains": list(chinese_domains),
+        "include_raw_content": bool(tavily_cfg.get("include_raw_content", True)),
+    }
+
+    try:
+        resp = requests.post(TAVILY_SEARCH_URL, json=payload, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        logger.warning("Tavily search failed for '%s': %s", algo["name"], exc)
+        return None
+
+    results = data.get("results") or []
+    if not results:
+        logger.info("Tavily returned no Chinese blog results for '%s'.", algo["name"])
+        return None
+
+    # Sort by preferred Chinese CP domain order first, then highest Tavily relevance score
+    ranked = sorted(
+        results,
+        key=lambda r: (
+            _domain_rank(r.get("url", ""), chinese_domains),
+            -float(r.get("score") or 0.0),
+        ),
+    )
+
+    min_chars = int(tavily_cfg.get("min_content_chars", 300))
+    for item in ranked:
+        url = (item.get("url") or "").strip()
+        if not url:
+            continue
+        if url.rstrip("/") in used_urls:
+            logger.info("Skipping already-used Chinese blog URL %s for '%s'.", url, algo["name"])
+            continue
+
+        content_md = _clean_tavily_content(item.get("raw_content") or "", url)
+        if len(content_md) < min_chars and cf_client is not None:
+            try:
+                html = cf_client.fetch_html(url)
+                fetched_md = html_to_markdown(html, base_url=url)
+                if len(fetched_md) > len(content_md):
+                    content_md = fetched_md
+            except Exception as exc:
+                logger.debug("Direct fetch fallback failed for %s: %s", url, exc)
+
+        if len(content_md) < min_chars:
+            snippet = _clean_tavily_content(item.get("content") or "", url)
+            if len(snippet) > len(content_md):
+                content_md = snippet
+
+        if len(content_md) < min_chars:
+            continue
+
+        host = (urlparse(url).netloc or "Chinese CP Blog").lower()
+        logger.info("Selected Chinese blog via Tavily for '%s': %s", algo["name"], url)
+        return {
+            "id": None,
+            "title": (item.get("title") or f"{algo['name']} — Chinese CP Tutorial").strip(),
+            "author": host,
+            "rating": None,
+            "tags": algo.get("tags", []),
+            "url": url,
+            "content": content_md,
+            "source": "chinese_blog",
+            "language": "zh",
+            "is_fallback_doc": False,
+        }
+
+    return None
+
+
 def discover_blog_for_algorithm(
     algo: dict[str, Any],
     cf_client: Any,
     state: dict[str, Any],
     topic_cfg: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Discover and retrieve the best Codeforces blog for an algorithm, or fall back to trusted docs."""
+    """Discover and retrieve the best tutorial blog: Chinese blog via Tavily -> Codeforces blog -> trusted docs."""
     sug_cfg = topic_cfg["suggestion"]
     lm_cfg = sug_cfg["learning_material"]
     blog_cfg = lm_cfg["blog"]
     sel_cfg = blog_cfg.get("selection", {})
 
+    # 1. Prioritize Chinese CP blogs researched via Tavily when enabled
+    if blog_cfg.get("prioritize_chinese", False):
+        zh_blog = search_chinese_blog_with_tavily(algo, cf_client, state, topic_cfg)
+        if zh_blog is not None:
+            return zh_blog
+
+    # 2. Codeforces blogs from catalog blog_ids
     skip_used = bool(blog_cfg.get("skip_used_blogs", True))
     min_rating = int(sel_cfg.get("min_blog_rating", 20))
     prefer_tags = {t.lower() for t in sel_cfg.get("prefer_tags", ["tutorial"])}

@@ -91,9 +91,20 @@ def render_daily_report(
             blog = sug.get("blog") or {}
             translation_rel = item.get("translation_rel_path")
 
-            lines.append(f"### {idx}. {sug['algorithm']}")
+            title_suffix = f" — `{sug['zh_name']}`" if sug.get("zh_name") else ""
+            lines.append(f"### {idx}. {sug['algorithm']}{title_suffix}")
             if verdict.get("weighted_total") is not None:
                 lines.append(f"> Điểm giám khảo: **{verdict['weighted_total']:.2f} / 5.00** (`{verdict.get('decision', 'accept')}`)")
+                lines.append("")
+
+            paper_ref = sug.get("paper_ref")
+            if isinstance(paper_ref, dict) and paper_ref:
+                lines.append("#### Nguồn gốc & Tài liệu tham khảo (Paper / References)")
+                lines.append(f"- **Paper / Tài liệu:** {paper_ref.get('title', 'N/A')}")
+                lines.append(f"- **Tác giả:** {paper_ref.get('author', 'N/A')} ({paper_ref.get('year', 'N/A')})")
+                lines.append(f"- **Nguồn / Hội nghị:** {paper_ref.get('venue', 'N/A')}")
+                if paper_ref.get("url"):
+                    lines.append(f"- **Reference link:** {paper_ref['url']}")
                 lines.append("")
 
             lines.append("#### Vì sao hợp với bạn")
@@ -111,8 +122,13 @@ def render_daily_report(
             lines.append("")
 
             if blog.get("is_fallback_doc"):
-                lines.append("#### Tài liệu bổ sung (không có blog Codeforces phù hợp)")
+                lines.append("#### Tài liệu bổ sung (không có blog phù hợp)")
                 lines.append(f"- **Tiêu đề:** {blog.get('title', 'Reference')}")
+                lines.append(f"- **Link:** {blog.get('url', '')}")
+            elif blog.get("source") == "chinese_blog":
+                lines.append("#### Blog thuật toán gốc (Trung Quốc)")
+                lines.append(f"- **Tiêu đề:** {blog.get('title', 'Untitled')}")
+                lines.append(f"- **Nguồn:** {blog.get('author', 'Chinese CP Blog')}")
                 lines.append(f"- **Link:** {blog.get('url', '')}")
             else:
                 lines.append("#### Blog Codeforces gốc")
@@ -174,11 +190,15 @@ def update_state_atomic(
                 blog_ids.append(int(blog["id"]))
             except (TypeError, ValueError):
                 pass
+        blog_urls: list[str] = []
+        if blog.get("url"):
+            blog_urls.append(str(blog["url"]).strip())
         updated["suggested"].append(
             {
                 "canonical_name": sug["algorithm"],
                 "aliases": list(sug.get("aliases", [])),
                 "blog_ids": blog_ids,
+                "blog_urls": blog_urls,
                 "date": date_str,
                 "status": "suggested",
             }

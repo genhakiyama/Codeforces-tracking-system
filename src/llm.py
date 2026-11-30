@@ -1,4 +1,4 @@
-"""LLM client (Groq primary + OpenRouter fallback), Vietnamese writer, and rubric judge."""
+"""LLM client (Groq Qwen-first -> DeepSeek -> OpenRouter failover), Vietnamese writer, and rubric judge."""
 
 from __future__ import annotations
 
@@ -18,17 +18,27 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PRIMARY_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_PRIMARY_MODELS = [
-    "llama-3.3-70b-versatile",
-    "qwen/qwen3-32b",
-    "llama-3.1-8b-instant",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+]
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEFAULT_DEEPSEEK_MODELS = [
+    "deepseek-flash",
+    "deepseek-chat",
 ]
 DEFAULT_FALLBACK_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_FALLBACK_MODELS = [
-    "qwen/qwen3-32b:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "deepseek/deepseek-chat-v3-0324:free",
-    "google/gemma-3-27b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-31b-it:free",
+    "openrouter/free",
 ]
+
+NON_RETRYABLE_STATUS_CODES = {400, 401, 402, 403, 404, 413}
+RATE_LIMIT_STATUS_CODES = {429}
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+RETRY_AFTER_RE = re.compile(r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|m)?", re.IGNORECASE)
 
 BLOG_URL_RE = re.compile(r"^https?://codeforces\.com/blog/entry/(\d+)/?$")
 
@@ -75,13 +85,14 @@ class LLMClient:
         self.providers = providers if providers is not None else self._load_providers_from_env()
         if not self.providers:
             raise ValueError(
-                "No LLM provider configured. Set LLM_API_KEY (Groq) and/or "
-                "LLM_FALLBACK_API_KEY (OpenRouter) in .env or environment variables."
+                "No LLM provider configured. Set DEEPSEEK_API_KEY, LLM_API_KEY (Groq), "
+                "and/or LLM_FALLBACK_API_KEY (OpenRouter) in .env or environment variables."
             )
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self._clients: dict[str, Any] = {}
+        self._cooldowns: dict[str, float] = {}
 
     @staticmethod
     def _load_providers_from_env() -> list[ProviderConfig]:
@@ -97,6 +108,22 @@ class LLMClient:
                         name=f"primary-{idx}",
                         api_key=primary_key,
                         base_url=primary_base,
+                        model=model,
+                    )
+                )
+
+        deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        if deepseek_key:
+            deepseek_base = os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL).strip()
+            deepseek_models = _parse_model_list(
+                "DEEPSEEK_MODELS", "DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODELS
+            )
+            for idx, model in enumerate(deepseek_models, start=1):
+                providers.append(
+                    ProviderConfig(
+                        name=f"deepseek-{idx}",
+                        api_key=deepseek_key,
+                        base_url=deepseek_base,
                         model=model,
                     )
                 )
@@ -136,11 +163,82 @@ class LLMClient:
                 "api_key": provider.api_key,
                 "base_url": provider.base_url,
                 "timeout": self.timeout,
+                # Disable SDK internal retries so 429/errors immediately fail over to the next model
+                "max_retries": 0,
             }
             if provider.extra_headers:
                 kwargs["default_headers"] = provider.extra_headers
             self._clients[client_key] = OpenAI(**kwargs)
         return self._clients[client_key]
+
+    @staticmethod
+    def _status_code(exc: Exception) -> int | None:
+        code = getattr(exc, "status_code", None)
+        if isinstance(code, int):
+            return code
+        msg = str(exc)
+        match = re.search(r"Error code:\s*(\d{3})\b", msg)
+        if match:
+            return int(match.group(1))
+        return None
+
+    @classmethod
+    def _is_rate_limit(cls, exc: Exception) -> bool:
+        code = cls._status_code(exc)
+        if code in RATE_LIMIT_STATUS_CODES:
+            return True
+        msg = str(exc).lower()
+        return "429" in msg or "rate limit" in msg or "too many requests" in msg
+
+    @classmethod
+    def _is_non_retryable(cls, exc: Exception) -> bool:
+        code = cls._status_code(exc)
+        return code in NON_RETRYABLE_STATUS_CODES
+
+    @staticmethod
+    def _extract_cooldown_seconds(exc: Exception, default: float = 30.0) -> float:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None)
+        if headers:
+            retry_after = headers.get("retry-after") or headers.get("Retry-After")
+            if retry_after:
+                try:
+                    return max(2.0, min(120.0, float(retry_after)))
+                except ValueError:
+                    pass
+
+        match = RETRY_AFTER_RE.search(str(exc))
+        if match:
+            val = float(match.group(1))
+            unit = (match.group(2) or "s").lower()
+            if unit == "ms":
+                val /= 1000.0
+            elif unit == "m":
+                val *= 60.0
+            return max(2.0, min(120.0, val))
+
+        return default
+
+    def _ordered_providers(self) -> list[ProviderConfig]:
+        """Return providers not on cooldown first; if all are cooling down, wait for the soonest."""
+        now = time.monotonic()
+        ready = [p for p in self.providers if now >= self._cooldowns.get(p.name, 0.0)]
+        if ready:
+            return ready
+
+        # All providers are on cooldown: wait for the earliest expiring one and try in expiry order
+        ordered = sorted(self.providers, key=lambda p: self._cooldowns.get(p.name, 0.0))
+        wait_sec = max(0.0, self._cooldowns.get(ordered[0].name, 0.0) - now)
+        if wait_sec > 0:
+            logger.info(
+                "All LLM providers are rate-limited; waiting %.1fs for %s (%s).",
+                wait_sec,
+                ordered[0].name,
+                ordered[0].model,
+            )
+            time.sleep(wait_sec)
+        self._cooldowns.pop(ordered[0].name, None)
+        return ordered
 
     def chat(
         self,
@@ -152,9 +250,12 @@ class LLMClient:
     ) -> str:
         """Send a chat completion request, retrying and failing over across providers."""
         last_error: Exception | None = None
+        candidates = self._ordered_providers()
+        had_failure = False
 
-        for provider in self.providers:
+        for provider in candidates:
             client = self._get_client(provider)
+            use_json_mode = json_mode
             for attempt in range(self.max_retries + 1):
                 try:
                     req: dict[str, Any] = {
@@ -165,16 +266,20 @@ class LLMClient:
                             {"role": "user", "content": user_prompt},
                         ],
                     }
-                    if json_mode:
+                    if use_json_mode:
                         req["response_format"] = {"type": "json_object"}
 
                     resp = client.chat.completions.create(**req)
-                    content = (resp.choices[0].message.content or "").strip()
+                    raw_content = (resp.choices[0].message.content or "").strip()
+                    content = THINK_BLOCK_RE.sub("", raw_content).strip()
                     if not content:
                         raise RuntimeError(f"Empty response from {provider.name} ({provider.model})")
+                    if had_failure or provider != self.providers[0]:
+                        logger.info("LLM call succeeded on %s (%s).", provider.name, provider.model)
                     return content
                 except Exception as exc:
                     last_error = exc
+                    had_failure = True
                     logger.warning(
                         "LLM call failed on %s (%s), attempt %d/%d: %s",
                         provider.name,
@@ -183,10 +288,30 @@ class LLMClient:
                         self.max_retries + 1,
                         exc,
                     )
+                    if use_json_mode and "response_format" in str(exc).lower():
+                        logger.info(
+                            "Retrying %s (%s) without response_format constraint.",
+                            provider.name,
+                            provider.model,
+                        )
+                        use_json_mode = False
+                        continue
+                    if self._is_rate_limit(exc):
+                        cooldown = self._extract_cooldown_seconds(exc)
+                        self._cooldowns[provider.name] = time.monotonic() + cooldown
+                        logger.info(
+                            "Rate limited on %s (%s); cooling down %.1fs and switching to next model.",
+                            provider.name,
+                            provider.model,
+                            cooldown,
+                        )
+                        break
+                    if self._is_non_retryable(exc):
+                        break
                     if attempt < self.max_retries:
                         time.sleep(self.retry_base_delay * (2**attempt))
 
-            logger.info("Switching from %s to next configured LLM provider.", provider.name)
+            logger.info("Switching from %s (%s) to next configured LLM provider.", provider.name, provider.model)
 
         raise RuntimeError(f"All LLM providers failed. Last error: {last_error}") from last_error
 
@@ -285,13 +410,19 @@ def generate_reason(
 ) -> str:
     """Generate the data-backed Vietnamese explanation ('vì sao hợp với bạn')."""
     system_prompt = (
-        "Bạn là huấn luyện viên lập trình thi đấu Codeforces. "
+        "Bạn là huấn luyện viên lập trình thi đấu Codeforces chuyên sâu về các thuật toán từ luận văn "
+        "đội tuyển quốc gia Trung Quốc (IOI 国家集训队论文) và tài liệu nghiên cứu thuật toán. "
         "Viết đoạn giải thích ngắn gọn bằng tiếng Việt (3-5 câu) giải thích vì sao thuật toán này phù hợp với người dùng. "
-        "BẮT BUỘC: trích dẫn chính xác số liệu được cung cấp, nêu rõ quy tắc ưu tiên (focus rule) đã kích hoạt, "
-        "và KHÔNG được bịa thêm bất kỳ con số nào không có trong dữ liệu."
+        "BẮT BUỘC: trích dẫn chính xác số liệu được cung cấp, nêu rõ quy tắc ưu tiên (focus rule) đã kích hoạt. "
+        "Nếu dữ liệu có `paper_ref` (bài báo / 国家集训队论文 gốc), BẮT BUỘC trích dẫn rõ tên paper, tác giả, năm "
+        "và nêu giá trị thực chiến của kỹ thuật này trong lập trình thi đấu. "
+        "KHÔNG được bịa thêm bất kỳ con số hay tên paper nào không có trong dữ liệu."
     )
     payload = {
         "algorithm": algo["name"],
+        "zh_name": algo.get("zh_name"),
+        "origin": algo.get("origin"),
+        "paper_ref": algo.get("paper_ref"),
         "algorithm_tags": algo.get("tags", []),
         "level_range": [algo.get("level_min"), algo.get("level_max")],
         "triggered_focus_rule": focus_rule,
@@ -316,7 +447,8 @@ def translate_blog(
 
     system_prompt = (
         "Bạn là dịch giả chuyên ngành lập trình thi đấu (competitive programming). "
-        "Dịch toàn bộ nội dung sang tiếng Việt tự nhiên, chính xác, giữ nguyên thuật ngữ tiếng Anh chuyên ngành. "
+        "Bài viết gốc có thể bằng tiếng Trung hoặc tiếng Anh. "
+        "Dịch toàn bộ nội dung sang tiếng Việt tự nhiên, chính xác, giữ nguyên thuật ngữ lập trình thi đấu tiếng Anh chuyên ngành. "
         f"TUYỆT ĐỐI GIỮ NGUYÊN KHÔNG DỊCH VÀ KHÔNG SỬA: {keep_list}. "
         "Không bịa thêm nội dung, không thay đổi độ phức tạp hay điều kiện biên."
     )
@@ -415,6 +547,7 @@ def run_pre_checks(
     duplicate_reason = None
     status_reason = None
     used_blog_ids: set[int] = set()
+    used_blog_urls: set[str] = set()
 
     for item in state.get("suggested", []):
         for bid in item.get("blog_ids", []):
@@ -422,6 +555,9 @@ def run_pre_checks(
                 used_blog_ids.add(int(bid))
             except (TypeError, ValueError):
                 pass
+        for u in item.get("blog_urls", []):
+            if isinstance(u, str) and u.strip():
+                used_blog_urls.add(u.strip().rstrip("/"))
 
         item_names = {_norm(item.get("canonical_name", ""))} | {
             _norm(a) for a in item.get("aliases", [])
@@ -503,21 +639,32 @@ def run_pre_checks(
     blog = suggestion.get("blog") or {}
     blog_url = (blog.get("url") or "").strip()
     is_fallback_doc = bool(blog.get("is_fallback_doc", False))
+    blog_source = (blog.get("source") or "").strip().lower()
+    blog_cfg = sug_cfg["learning_material"]["blog"]
+    chinese_domains = blog_cfg.get("chinese_domains", [])
+    skip_used_blogs = bool(blog_cfg.get("skip_used_blogs", True))
 
-    if not is_fallback_doc:
-        match = BLOG_URL_RE.match(blog_url)
-        if not match:
-            failed.append({"id": "blog_url_valid", "reason": f"Invalid Codeforces blog URL: '{blog_url}'."})
-        else:
-            blog_id = int(match.group(1))
-            if sug_cfg["learning_material"]["blog"].get("skip_used_blogs", True) and blog_id in used_blog_ids:
-                failed.append({"id": "blog_url_valid", "reason": f"Blog ID {blog_id} was already used."})
-    else:
+    if is_fallback_doc:
         trusted = sug_cfg.get("trusted_doc_domains", [])
         if not any(domain in blog_url for domain in trusted):
             failed.append(
                 {"id": "blog_url_valid", "reason": f"Fallback URL '{blog_url}' is not in trusted_doc_domains."}
             )
+    elif blog_source == "chinese_blog" or any(domain in blog_url for domain in chinese_domains):
+        if not any(domain in blog_url for domain in chinese_domains):
+            failed.append(
+                {"id": "blog_url_valid", "reason": f"Chinese blog URL '{blog_url}' is not in chinese_domains."}
+            )
+        elif skip_used_blogs and blog_url.rstrip("/") in used_blog_urls:
+            failed.append({"id": "blog_url_valid", "reason": f"Chinese blog URL '{blog_url}' was already used."})
+    else:
+        match = BLOG_URL_RE.match(blog_url)
+        if not match:
+            failed.append({"id": "blog_url_valid", "reason": f"Invalid Codeforces blog URL: '{blog_url}'."})
+        else:
+            blog_id = int(match.group(1))
+            if skip_used_blogs and blog_id in used_blog_ids:
+                failed.append({"id": "blog_url_valid", "reason": f"Blog ID {blog_id} was already used."})
 
     blog_content = (blog.get("content") or "").strip()
     if not blog_content:
@@ -625,6 +772,9 @@ def write_and_judge_suggestion(
     """Run deterministic pre-checks, then execute the Writer -> Judge -> Revise loop."""
     suggestion: dict[str, Any] = {
         "algorithm": algo["name"],
+        "zh_name": algo.get("zh_name"),
+        "origin": algo.get("origin"),
+        "paper_ref": algo.get("paper_ref"),
         "aliases": algo.get("aliases", []),
         "problems": problems,
         "blog": blog,

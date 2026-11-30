@@ -71,7 +71,7 @@
   },
 
   "suggestion": {
-    "max_new_per_run": 2,
+    "max_new_per_run": 1,
     "problems_per_suggestion": 3,
     "min_problems_per_suggestion": 1,
     "catalog_file": "data/algorithms_catalog.json",
@@ -131,7 +131,8 @@
     "candidate_filter": {
       "use_catalog_level": true,
       "level_min_field": "level_min",
-      "level_max_field": "level_max"
+      "level_max_field": "level_max",
+      "prioritize_paper_algorithms": true
     },
     "problem_filter": {
       "exclude_solved": true,
@@ -149,12 +150,31 @@
     },
 
     "learning_material": {
-      "primary": "codeforces_blog",
+      "primary": "chinese_blog",
       "blog": {
         "enabled": true,
+        "prioritize_chinese": true,
+        "chinese_domains": [
+          "oi-wiki.org",
+          "luogu.com.cn",
+          "zhuanlan.zhihu.com",
+          "cnblogs.com",
+          "blog.csdn.net"
+        ],
+        "tavily": {
+          "enabled": true,
+          "search_depth": "advanced",
+          "max_results": 5,
+          "include_raw_content": true,
+          "min_content_chars": 300
+        },
         "api_url": "https://codeforces.com/api/blogEntry.view?blogEntryId={blog_id}",
         "url_template": "https://codeforces.com/blog/entry/{blog_id}",
         "discovery": [
+          {
+            "method": "tavily_chinese_search",
+            "query_template": "{algorithm} 算法 详解 模板"
+          },
           { "method": "catalog_blog_ids", "field": "blog_ids" },
           {
             "method": "web_search",
@@ -201,6 +221,11 @@
       }
     },
     "trusted_doc_domains": [
+      "oi-wiki.org",
+      "luogu.com.cn",
+      "zhuanlan.zhihu.com",
+      "cnblogs.com",
+      "blog.csdn.net",
       "cp-algorithms.com",
       "usaco.guide",
       "wiki.vnoi.info",

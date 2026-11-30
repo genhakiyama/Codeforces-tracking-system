@@ -39,7 +39,18 @@ from src.blogs import discover_blog_for_algorithm
 from src.candidates import candidates
 from src.cf_api import CF
 from src.db import TrackerDB, merge_states
-from src.llm import LLMClient, ProviderConfig, run_pre_checks, write_and_judge_suggestion
+from src.llm import (
+    DEFAULT_DEEPSEEK_BASE_URL,
+    DEFAULT_DEEPSEEK_MODELS,
+    DEFAULT_FALLBACK_BASE_URL,
+    DEFAULT_FALLBACK_MODELS,
+    DEFAULT_PRIMARY_BASE_URL,
+    DEFAULT_PRIMARY_MODELS,
+    LLMClient,
+    ProviderConfig,
+    run_pre_checks,
+    write_and_judge_suggestion,
+)
 from src.report import render_daily_report, save_blog_translation, update_state_atomic
 
 # =============================================================================
@@ -51,32 +62,35 @@ LLM_CONFIG: dict[str, Any] = {
     "max_retries_per_model": 2,
     "retry_base_delay_seconds": 2.0,
     "providers": [
-        # Primary: Groq Free Tier (OpenAI-compatible)
+        # Primary: Groq Free Tier (Qwen prioritized first)
         {
             "name": "groq",
             "api_key_env": "LLM_API_KEY",
             "base_url_env": "LLM_BASE_URL",
-            "default_base_url": "https://api.groq.com/openai/v1",
+            "default_base_url": DEFAULT_PRIMARY_BASE_URL,
             "models_env": "LLM_MODELS",
-            "default_models": [
-                "llama-3.3-70b-versatile",
-                "qwen/qwen3-32b",
-                "llama-3.1-8b-instant",
-            ],
+            "model_env": "LLM_MODEL",
+            "default_models": list(DEFAULT_PRIMARY_MODELS),
+        },
+        # Secondary: DeepSeek Platform (OpenAI-compatible)
+        {
+            "name": "deepseek",
+            "api_key_env": "DEEPSEEK_API_KEY",
+            "base_url_env": "DEEPSEEK_BASE_URL",
+            "default_base_url": DEFAULT_DEEPSEEK_BASE_URL,
+            "models_env": "DEEPSEEK_MODELS",
+            "model_env": "DEEPSEEK_MODEL",
+            "default_models": list(DEFAULT_DEEPSEEK_MODELS),
         },
         # Fallback: OpenRouter Free Tier (OpenAI-compatible)
         {
             "name": "openrouter",
             "api_key_env": "LLM_FALLBACK_API_KEY",
             "base_url_env": "LLM_FALLBACK_BASE_URL",
-            "default_base_url": "https://openrouter.ai/api/v1",
+            "default_base_url": DEFAULT_FALLBACK_BASE_URL,
             "models_env": "LLM_FALLBACK_MODELS",
-            "default_models": [
-                "qwen/qwen3-32b:free",
-                "meta-llama/llama-3.3-70b-instruct:free",
-                "deepseek/deepseek-chat-v3-0324:free",
-                "google/gemma-3-27b-it:free",
-            ],
+            "model_env": "LLM_FALLBACK_MODEL",
+            "default_models": list(DEFAULT_FALLBACK_MODELS),
             "extra_headers": {"X-Title": "AutoLoopAndJudging-CodeforcesTracker"},
         },
     ],
@@ -131,11 +145,13 @@ def build_llm_client(cfg: dict[str, Any]) -> LLMClient:
             continue
         base_url = os.getenv(spec["base_url_env"], spec["default_base_url"]).strip()
         raw_models = os.getenv(spec["models_env"], "").strip()
-        models = (
-            [m.strip() for m in raw_models.split(",") if m.strip()]
-            if raw_models
-            else list(spec["default_models"])
-        )
+        single_model = os.getenv(spec.get("model_env", ""), "").strip() if spec.get("model_env") else ""
+        if raw_models:
+            models = [m.strip() for m in raw_models.split(",") if m.strip()]
+        elif single_model:
+            models = [single_model, *spec["default_models"]]
+        else:
+            models = list(spec["default_models"])
         for idx, model in enumerate(dict.fromkeys(models), start=1):
             provider_configs.append(
                 ProviderConfig(
@@ -320,6 +336,9 @@ def run_research_loop(args: argparse.Namespace) -> int:
         # 4. Candidate & Problem Filtering
         catalog_tags = {t for entry in catalog for t in entry.get("tags", [])}
         focus_tags = rank_focus_tags(stats, catalog_tags, sug_cfg["focus_priority"], now_ts=now_ts)
+        prioritize_papers = bool(
+            sug_cfg.get("candidate_filter", {}).get("prioritize_paper_algorithms", False)
+        )
         cand_list = candidates(
             catalog,
             state,
@@ -327,6 +346,7 @@ def run_research_loop(args: argparse.Namespace) -> int:
             hi,
             cooldown_days=int(sug_cfg["dedupe"].get("cooldown_days", 90)),
             focus_tags=focus_tags,
+            prioritize_paper_algorithms=prioritize_papers,
             now=now,
         )
         logger.info(

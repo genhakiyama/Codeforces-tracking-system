@@ -54,9 +54,10 @@ def candidates(
     *,
     cooldown_days: int = 90,
     focus_tags: list[dict[str, Any]] | None = None,
+    prioritize_paper_algorithms: bool = False,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Filter catalog by dedupe/cooldown/status/level overlap, then rank by weak-tag priority."""
+    """Filter catalog by dedupe/cooldown/status/level overlap, then rank by paper & weak-tag priority."""
     blocked = suggested_keys(state, cooldown_days=cooldown_days, now=now)
     out: list[dict[str, Any]] = []
 
@@ -67,20 +68,22 @@ def candidates(
         if int(entry["level_min"]) <= int(hi) and int(entry["level_max"]) >= int(lo):
             out.append(entry)
 
-    if not focus_tags:
+    if not focus_tags and not prioritize_paper_algorithms:
         return out
 
-    tag_rank = {item["tag"]: idx for idx, item in enumerate(focus_tags)}
-    fallback_rank = len(focus_tags) + 1
+    tag_rank = {item["tag"]: idx for idx, item in enumerate(focus_tags or [])}
+    fallback_rank = len(tag_rank) + 1
 
-    def sort_key(entry: dict[str, Any]) -> tuple[int, int, int, str]:
+    def sort_key(entry: dict[str, Any]) -> tuple[int, int, int, int, str]:
+        is_paper = bool(entry.get("paper_ref") or entry.get("origin") == "chinese_paper")
+        paper_rank = 0 if (prioritize_paper_algorithms and is_paper) else (1 if prioritize_paper_algorithms else 0)
         e_tags = set(entry.get("tags", []))
         matched_ranks = [tag_rank[t] for t in e_tags if t in tag_rank]
         best_rank = min(matched_ranks) if matched_ranks else fallback_rank
         overlap_count = len(matched_ranks)
-        # Prefer algorithms matching the highest-priority focus tag, then more weak tags,
-        # then closer level_min to lo, then alphabetical name for determinism.
-        return (best_rank, -overlap_count, abs(int(entry["level_min"]) - int(lo)), entry["name"])
+        # Prefer paper/Chinese-origin algorithms (when enabled), then highest-priority focus tag,
+        # then more weak tags, then closer level_min to lo, then alphabetical name for determinism.
+        return (paper_rank, best_rank, -overlap_count, abs(int(entry["level_min"]) - int(lo)), entry["name"])
 
     out.sort(key=sort_key)
     return out

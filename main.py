@@ -270,6 +270,7 @@ def _execute_pipeline(
     focus_tags = rank_focus_tags(stats, catalog_tags, sug_cfg["focus_priority"], now_ts=now_ts)
     cooldown_days = int(sug_cfg["dedupe"].get("cooldown_days", 90))
 
+    prioritize_papers = bool(sug_cfg.get("candidate_filter", {}).get("prioritize_paper_algorithms", False))
     cand_list = candidates(
         catalog,
         state,
@@ -277,6 +278,7 @@ def _execute_pipeline(
         hi,
         cooldown_days=cooldown_days,
         focus_tags=focus_tags,
+        prioritize_paper_algorithms=prioritize_papers,
         now=now,
     )
     logger.info(

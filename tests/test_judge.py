@@ -194,8 +194,8 @@ def test_write_and_judge_revision_loop_with_mock_llm() -> None:
 
 
 def test_llm_client_failover_from_groq_to_openrouter() -> None:
-    p1 = ProviderConfig("groq-1", "k1", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile")
-    p2 = ProviderConfig("openrouter-1", "k2", "https://openrouter.ai/api/v1", "qwen/qwen3-32b:free")
+    p1 = ProviderConfig("groq-1", "k1", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b")
+    p2 = ProviderConfig("openrouter-1", "k2", "https://openrouter.ai/api/v1", "nvidia/nemotron-3-ultra-550b-a55b:free")
     client = LLMClient(providers=[p1, p2], max_retries=0, retry_base_delay=0)
 
     class FailingOpenAI:
@@ -211,7 +211,7 @@ def test_llm_client_failover_from_groq_to_openrouter() -> None:
                 @staticmethod
                 def create(**kw: Any) -> Any:
                     class Msg:
-                        content = '```json\n{"status": "ok"}\n```'
+                        content = '<think>reasoning</think>\n```json\n{"status": "ok"}\n```'
 
                     class Choice:
                         message = Msg()
@@ -226,3 +226,170 @@ def test_llm_client_failover_from_groq_to_openrouter() -> None:
         f"{p2.base_url}|{p2.api_key}": WorkingOpenAI(),
     }
     assert client.chat_json("sys", "usr") == {"status": "ok"}
+
+
+def test_llm_client_fast_failover_on_404_without_retries() -> None:
+    p1 = ProviderConfig("groq-1", "k1", "https://api.groq.com/openai/v1", "deprecated-model")
+    p2 = ProviderConfig("groq-2", "k1", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b")
+    client = LLMClient(providers=[p1, p2], max_retries=3, retry_base_delay=0)
+    calls: list[str] = []
+
+    class NotFoundError(RuntimeError):
+        status_code = 404
+
+    class MockOpenAI:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw: Any) -> Any:
+                    calls.append(kw["model"])
+                    if kw["model"] == "deprecated-model":
+                        raise NotFoundError("Error code: 404 - model not found")
+
+                    class Msg:
+                        content = "hello"
+
+                    class Choice:
+                        message = Msg()
+
+                    class Resp:
+                        choices = [Choice()]
+
+                    return Resp()
+
+    client._clients = {f"{p1.base_url}|{p1.api_key}": MockOpenAI()}
+    assert client.chat("sys", "usr") == "hello"
+    # Should not retry the 404 model 4 times; only 1 attempt before switching
+    assert calls == ["deprecated-model", "openai/gpt-oss-120b"]
+
+
+def test_llm_client_immediate_swap_and_cooldown_on_429() -> None:
+    p1 = ProviderConfig("groq-1", "k1", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b")
+    p2 = ProviderConfig("openrouter-1", "k2", "https://openrouter.ai/api/v1", "nvidia/nemotron-3-ultra-550b-a55b:free")
+    client = LLMClient(providers=[p1, p2], max_retries=2, retry_base_delay=0)
+    calls: list[str] = []
+
+    class RateLimitError(RuntimeError):
+        status_code = 429
+
+    class RateLimitedGroq:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw: Any) -> Any:
+                    calls.append(kw["model"])
+                    raise RateLimitError("Error code: 429 - Rate limit reached. Please try again in 30s.")
+
+    class WorkingOpenRouter:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw: Any) -> Any:
+                    calls.append(kw["model"])
+
+                    class Msg:
+                        content = "fallback ok"
+
+                    class Choice:
+                        message = Msg()
+
+                    class Resp:
+                        choices = [Choice()]
+
+                    return Resp()
+
+    client._clients = {
+        f"{p1.base_url}|{p1.api_key}": RateLimitedGroq(),
+        f"{p2.base_url}|{p2.api_key}": WorkingOpenRouter(),
+    }
+
+    # First call: tries groq-1 once, immediately swaps to openrouter-1 without retrying groq-1
+    assert client.chat("sys", "usr") == "fallback ok"
+    # Second call: groq-1 is on cooldown, so it goes straight to openrouter-1
+    assert client.chat("sys", "usr") == "fallback ok"
+    assert calls == [
+        "openai/gpt-oss-120b",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+    ]
+
+
+def test_load_providers_places_qwen_first(monkeypatch: Any) -> None:
+    monkeypatch.setenv("LLM_API_KEY", "groq-test-key")
+    monkeypatch.delenv("LLM_MODELS", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+    monkeypatch.delenv("DEEPSEEK_MODELS", raising=False)
+    monkeypatch.delenv("DEEPSEEK_MODEL", raising=False)
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", "or-test-key")
+
+    providers = LLMClient._load_providers_from_env()
+    names = [p.name for p in providers]
+    assert names[0] == "primary-1"
+    assert providers[0].model == "qwen/qwen3.8-27b"
+    assert names.index("primary-1") < names.index("deepseek-1") < names.index("fallback-1")
+
+
+def test_chinese_blog_pre_checks_and_tavily_discovery(monkeypatch: Any) -> None:
+    from src.blogs import search_chinese_blog_with_tavily
+
+    now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    sug, state, ps_index, solved = _base_valid_fixture()
+    algo = next(e for e in CATALOG if e["name"] == "Digit DP")
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "results": [
+                    {
+                        "url": "https://blog.csdn.net/example/article/details/123",
+                        "title": "数位 DP - CSDN",
+                        "score": 0.95,
+                        "raw_content": "数位 DP 详解 " * 80,
+                    },
+                    {
+                        "url": "https://oi-wiki.org/dp/number/",
+                        "title": "数位 DP - OI Wiki",
+                        "score": 0.85,
+                        "raw_content": "数位 DP（Digit DP）是 OI 中常见的动态规划模型。" * 40,
+                    },
+                ]
+            }
+
+    monkeypatch.setattr("src.blogs.requests.post", lambda *a, **kw: FakeResp())
+
+    blog = search_chinese_blog_with_tavily(
+        algo=algo,
+        cf_client=None,
+        state=state,
+        topic_cfg=TOPIC_CFG,
+        api_key="tvly-test-key",
+    )
+    assert blog is not None
+    # oi-wiki.org should be prioritized over blog.csdn.net
+    assert blog["url"] == "https://oi-wiki.org/dp/number/"
+    assert blog["source"] == "chinese_blog"
+
+    zh_sug = {**sug, "blog": blog}
+    passed, failed = run_pre_checks(zh_sug, CATALOG, state, ps_index, solved, TOPIC_CFG, now=now)
+    assert passed is True and failed == []
+
+    # Reused Chinese blog URL should fail blog_url_valid
+    used_state = {
+        "handle": "Raiden_Shougun",
+        "suggested": [
+            {
+                "canonical_name": "Other",
+                "aliases": [],
+                "blog_ids": [],
+                "blog_urls": ["https://oi-wiki.org/dp/number/"],
+                "date": "2020-01-01",
+                "status": "suggested",
+            }
+        ],
+    }
+    passed, failed = run_pre_checks(zh_sug, CATALOG, used_state, ps_index, solved, TOPIC_CFG, now=now)
+    assert not passed and any(f["id"] == "blog_url_valid" for f in failed)
