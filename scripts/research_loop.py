@@ -44,6 +44,8 @@ from src.llm import (
     DEFAULT_DEEPSEEK_MODELS,
     DEFAULT_OPENROUTER_BASE_URL,
     DEFAULT_OPENROUTER_MODELS,
+    DEFAULT_PRIMARY_BASE_URL,
+    DEFAULT_PRIMARY_MODELS,
     LLMClient,
     ProviderConfig,
     run_pre_checks,
@@ -60,7 +62,17 @@ LLM_CONFIG: dict[str, Any] = {
     "max_retries_per_model": 2,
     "retry_base_delay_seconds": 2.0,
     "providers": [
-        # Primary: OpenRouter Free Tier (OpenAI-compatible)
+        # Primary: Groq Free Tier (Qwen only)
+        {
+            "name": "groq",
+            "api_key_envs": ["LLM_API_KEY"],
+            "base_url_envs": ["LLM_BASE_URL"],
+            "default_base_url": DEFAULT_PRIMARY_BASE_URL,
+            "models_envs": ["LLM_MODELS"],
+            "model_envs": ["LLM_MODEL"],
+            "default_models": list(DEFAULT_PRIMARY_MODELS),
+        },
+        # Fallback 1: OpenRouter Free Tier (OpenAI-compatible)
         {
             "name": "openrouter",
             "api_key_envs": ["OPENROUTER_API_KEY", "LLM_FALLBACK_API_KEY"],
@@ -71,7 +83,7 @@ LLM_CONFIG: dict[str, Any] = {
             "default_models": list(DEFAULT_OPENROUTER_MODELS),
             "extra_headers": {"X-Title": "AutoLoopAndJudging-CodeforcesTracker"},
         },
-        # Fallback: DeepSeek Platform (OpenAI-compatible)
+        # Fallback 2: DeepSeek Platform (OpenAI-compatible)
         {
             "name": "deepseek",
             "api_key_envs": ["DEEPSEEK_API_KEY"],
