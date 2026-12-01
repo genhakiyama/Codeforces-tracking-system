@@ -1,6 +1,6 @@
 {
   "handle": "Raiden_Shougun",
-  "updated_at": "2026-12-01T02:20:33.925228+00:00",
+  "updated_at": "2026-12-01T02:27:12.555589+00:00",
   "last_band": "expert",
   "suggested": [
     {
@@ -14,6 +14,21 @@
       "blog_ids": [],
       "blog_urls": [
         "https://www.luogu.com.cn/article/jvpp45rw"
+      ],
+      "date": "2026-12-01",
+      "status": "suggested"
+    },
+    {
+      "canonical_name": "Leftist Tree (Mergeable Heap)",
+      "aliases": [
+        "leftist tree",
+        "mergeable heap",
+        "cây lệch trái",
+        "左偏树"
+      ],
+      "blog_ids": [],
+      "blog_urls": [
+        "https://oi-wiki.org/ds/leftist-tree"
       ],
       "date": "2026-12-01",
       "status": "suggested"

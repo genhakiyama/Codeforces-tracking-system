@@ -21,36 +21,62 @@
 - **`shortest paths`** (tag có tỷ lệ sai cao): số lần thử=3, sai=2, tỷ lệ WA=66.7%
 
 ## Đề xuất thuật toán mới
-### 1. Long-Chain Decomposition — `长链剖分`
-> Điểm giám khảo: **3.80 / 5.00** (Chấp nhận)
+### 1. Leftist Tree (Mergeable Heap) — `左偏树 (可并堆)`
+> Điểm giám khảo: **4.40 / 5.00** (Chấp nhận)
 
 #### Nguồn gốc & Tài liệu tham khảo
-- **Bài báo / Tài liệu gốc:** 长链剖分优化树上 DP 与树上 k 级祖先
-- **Tác giả:** Chinese OI Community (2017)
-- **Nguồn / Hội nghị:** Chinese OI Paper / OI-Wiki
-- **Liên kết tham khảo:** https://oi-wiki.org/graph/hld/#%E9%95%BF%E9%93%BE%E5%89%96%E5%88%86
+- **Bài báo / Tài liệu gốc:** 左偏树的特点及其应用
+- **Tác giả:** 黄源河 (Huang Yuanhe) (2005)
+- **Nguồn / Hội nghị:** IOI 2005 中国国家集训队论文
+- **Liên kết tham khảo:** https://oi-wiki.org/ds/leftist-tree/
 
 #### Vì sao hợp với bạn
-Thuật toán Long-Chain Decomposition (Phân rã chuỗi dài) được đề xuất vì tag "trees" của bạn có tỷ lệ sai (WA rate) rất cao, cụ thể là 76.19% (16/21 lần thử), cho thấy bạn đang gặp khó khăn lớn trong việc xử lý các bài toán động quy trên cây. Mặc dù bài viết gốc tập trung vào Heavy-Light Decomposition (HLD) để giải quyết các truy vấn đường đi, nhưng việc nắm vững tư duy phân rã chuỗi (chia cây thành các đoạn liên tiếp) là nền tảng quan trọng để hiểu và cài đặt Long-Chain Decomposition, vốn tối ưu hóa các bài toán DP trên cây có độ phức tạp $O(n \log n)$ hoặc $O(n)$ thay vì $O(n^2)$. Bài viết trích dẫn từ OI-Wiki (2017) cung cấp cơ sở lý thuyết vững chắc về cách các nút được sắp xếp theo thứ tự DFS liên tiếp, giúp bạn áp dụng các cấu trúc dữ liệu như Segment Tree hoặc kỹ thuật "trượt cửa sổ" trên các chuỗi dài, từ đó giảm thiểu lỗi logic thường gặp khi xử lý cây.
+Thuật toán Leftist Tree phù hợp vì bạn đang gặp tỷ lệ sai (WA) cao 76,19% trên thẻ "trees" (16/21 lần nộp sai) – chính quy tắc `high_wa_rate` đã kích hoạt. Cây lệch trái là đống có thể hợp nhất (mergeable heap) đảm bảo độ phức tạp O(log n) cho mọi thao tác hợp nhất, chèn, xóa, rất hữu ích cho các bài toán đòi hỏi gộp đống trên cây hoặc dãy (ví dụ SCOI2011, BOI2004). Tài liệu tham khảo "左偏树的特点及其应用" của Hoàng Nguyên Hà (2005), bài báo đội tuyển IOI 2005 Trung Quốc, cung cấp cơ sở lý thuyết chặt chẽ và giá trị thực chiến cao cho các đối thủ rating 2100–2800.
 
 #### Bài luyện tập chưa làm
+- [2183D2 — Tree Coloring (Hard Version)](https://codeforces.com/problemset/problem/2183/D2) (Độ khó: **2100**, Thẻ: `combinatorics, constructive algorithms, data structures, dfs and similar, greedy, implementation, trees`)
 - [2229E — Deconstruction Tree](https://codeforces.com/problemset/problem/2229/E) (Độ khó: **2100**, Thẻ: `combinatorics, data structures, dp, graphs, trees`)
-- [2033G — Sakurako and Chefir](https://codeforces.com/problemset/problem/2033/G) (Độ khó: **2200**, Thẻ: `data structures, dfs and similar, dp, greedy, trees`)
 - [2254G — Nightcrawler](https://codeforces.com/problemset/problem/2254/G) (Độ khó: **2200**, Thẻ: `data structures, dfs and similar, dp, greedy, sortings, trees`)
 
 #### Blog thuật toán gốc (Trung Quốc)
-- **Tiêu đề:** 题解：P3384 【模板】重链剖分/树链剖分 - 洛谷专栏
-- **Nguồn:** www.luogu.com.cn
-- **Liên kết:** https://www.luogu.com.cn/article/jvpp45rw
+- **Tiêu đề:** 左偏树 - OI Wiki
+- **Nguồn:** oi-wiki.org
+- **Liên kết:** https://oi-wiki.org/ds/leftist-tree
 
 #### Tóm tắt tiếng Việt
-- **Ý tưởng chính**: Phân rã cây thành các chuỗi (chain) dựa trên các cạnh nặng (nối với con có cây con lớn nhất) hoặc con dài nhất (trong Long-Chain Decomposition). Các nút trên mỗi chuỗi có thứ tự DFS liên tiếp, cho phép sử dụng các cấu trúc dữ liệu tuyến tính hoặc cây đoạn để xử lý thông tin.
-- **Khi nào dùng**: Dùng khi cần xử lý các truy vấn trên đường đi trong cây (LCA, cập nhật/truy vấn đoạn) hoặc các bài toán động quy trên cây cần tối ưu độ phức tạp (đặc biệt Long-Chain Decomposition cho DP $O(n \log n)$).
-- **Độ phức tạp**: 
-  - HLD: $O(\log^2 n)$ cho thao tác đường đi, $O(\log n)$ cho thao tác cây con.
-  - Long-Chain Decomposition: Thường cải thiện DP từ $O(n^2)$ xuống $O(n \log n)$ hoặc $O(n)$ tùy bài toán.
-- **Cách cài đặt (tóm tắt)**: Thực hiện 2 lần DFS. DFS1 tính kích thước cây con, độ sâu và xác định con nặng/dài. DFS2 gán thứ tự DFS (dfn) và đỉnh chuỗi (top). Sau đó, sử dụng Segment Tree hoặc kỹ thuật trượt trên mảng dfn để xử lý truy vấn.
-- **Lỗi thường gặp**: Nhầm lẫn giữa con nặng (size lớn nhất) và con dài (độ sâu lớn nhất) khi áp dụng Long-Chain Decomposition; sai lệch trong việc xác định khoảng liên tiếp của cây con hoặc đường đi do không kiểm tra kỹ thứ tự DFS; quên xử lý trường hợp hai nút nằm trên cùng một chuỗi nặng.
+**Ý tưởng chính**  
+Leftist Tree (cây lệch trái) là cây nhị phân vừa giữ tính chất đống (giá trị gốc nhỏ nhất) vừa giữ tính chất "lệch trái": `dist` (khoảng cách đến nút ngoài gần nhất) của con trái luôn ≥ `dist` của con phải. Nhờ đó đường đi bên phải tối đa O(log n), cho phép hợp nhất hai đống trong O(log n).
+
+**Khi nào dùng**  
+Cần cấu trúc dữ liệu hỗ trợ hợp nhất đống (merge), chèn, xóa gốc, xóa nút bất kỳ, cộng/trừ/nhân lazy tag cho toàn bộ đống – thường gặp trong bài toán trên cây, dãy số, hoặc khi phải gộp nhiều hàng đợi ưu tiên.
+
+**Độ phức tạp**  
+- `merge`, `insert`, `delete_root`, `delete_arbitrary`: O(log n) worst-case.  
+- Lazy tag (add, multiply positive): O(1) mỗi nút, push down khi cần.
+
+**Cách cài đặt (tóm tắt)**  
+```cpp
+struct Node { int val, d, ls, rs; };
+int merge(int x, int y) {
+    if (!x || !y) return x | y;
+    if (t[x].val > t[y].val) swap(x, y);
+    t[x].rs = merge(t[x].rs, y);
+    if (t[t[x].rs].d > t[t[x].ls].d) swap(t[x].ls, t[x].rs);
+    t[x].d = t[t[x].rs].d + 1;
+    return x;
+}
+```
+- Chèn: `merge(root, new_node)`.  
+- Xóa gốc: `merge(t[root].ls, t[root].rs)`.  
+- Xóa nút bất kỳ: cần con trỏ cha hoặc đánh dấu xóa lười, sau đó `merge` hai con.  
+- Lazy tag: lưu `add`, `mul` trên nút, `push_down` khi truy cập con.
+
+**Lỗi thường gặp**  
+- Quên cập nhật `dist` sau `merge`.  
+- Nhầm định nghĩa `dist` của nút rỗng: code dùng `-1`, văn bản dùng `0` → dễ sai so sánh.  
+- Hoán đổi con trái/phái sai điều kiện (`dist` trái < `dist` phải).  
+- Không `push_down` lazy tag trước khi đệ quy `merge` hoặc truy cập con.  
+- Đệ quy sâu gây tràn stack (dù log n, nhưng C++ có thể cần tăng stack size).
 
 #### Bản dịch tiếng Việt đầy đủ
-- [Đọc bản dịch đầy đủ](blogs/long_chain_decomposition_vi.md)
+- [Đọc bản dịch đầy đủ](blogs/leftist_tree_mergeable_heap_vi.md)
