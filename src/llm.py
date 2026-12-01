@@ -1,7 +1,9 @@
-"""LLM client (OpenRouter free tier primary + DeepSeek Platform fallback), Vietnamese writer, and rubric judge."""
+"""LLM client (Groq Qwen primary -> OpenRouter free tier -> DeepSeek Platform fallback), Vietnamese writer, and rubric judge."""
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import logging
 import os
@@ -9,6 +11,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import jsonschema
@@ -16,6 +19,10 @@ from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_PRIMARY_BASE_URL = "https://api.groq.com/openai/v1"
+DEFAULT_PRIMARY_MODELS = [
+    "qwen/qwen3.8-27b",
+]
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_MODELS = [
     "nvidia/nemotron-3-ultra-550b-a55b:free",
@@ -78,10 +85,60 @@ class ProviderConfig:
     base_url: str
     model: str
     extra_headers: dict[str, str] | None = None
+    otpm_limit: int | None = None
+    itpm_limit: int | None = None
+    min_interval_seconds: float = 0.0
+
+
+def _estimate_tokens(text: str) -> int:
+    """Conservative token estimate (~3 chars/token to cover Vietnamese/Chinese text)."""
+    return max(1, (len(text) + 2) // 3)
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
+
+
+def _call_chat(
+    client: Any,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    temperature: float = 0.2,
+    json_mode: bool = False,
+    max_tokens: int | None = None,
+) -> str:
+    kwargs: dict[str, Any] = {"temperature": temperature, "json_mode": json_mode}
+    if max_tokens is not None and _accepts_kwarg(client.chat, "max_tokens"):
+        kwargs["max_tokens"] = max_tokens
+    return client.chat(system_prompt, user_prompt, **kwargs)
+
+
+def _call_chat_json(
+    client: Any,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    schema: dict[str, Any] | None = None,
+    temperature: float = 0.1,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"schema": schema, "temperature": temperature}
+    if max_tokens is not None and _accepts_kwarg(client.chat_json, "max_tokens"):
+        kwargs["max_tokens"] = max_tokens
+    return client.chat_json(system_prompt, user_prompt, **kwargs)
 
 
 class LLMClient:
-    """OpenAI-compatible client with automatic OpenRouter (free) -> DeepSeek Platform failover."""
+    """OpenAI-compatible client with automatic Groq (Qwen) -> OpenRouter (free) -> DeepSeek failover,
+    proactive token-budget routing, and sliding-window pacing."""
 
     def __init__(
         self,
@@ -94,20 +151,45 @@ class LLMClient:
         self.providers = providers if providers is not None else self._load_providers_from_env()
         if not self.providers:
             raise ValueError(
-                "No LLM provider configured. Set OPENROUTER_API_KEY / LLM_FALLBACK_API_KEY "
-                "(OpenRouter) and/or DEEPSEEK_API_KEY in .env or environment variables."
+                "No LLM provider configured. Set LLM_API_KEY (Groq), OPENROUTER_API_KEY / "
+                "LLM_FALLBACK_API_KEY (OpenRouter), and/or DEEPSEEK_API_KEY in .env."
             )
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self._clients: dict[str, Any] = {}
         self._cooldowns: dict[str, float] = {}
+        # Sliding 60s token usage per provider: list of (monotonic_ts, input_tokens, output_tokens)
+        self._usage_log: dict[str, list[tuple[float, int, int]]] = {}
+        self._last_call_ts: dict[str, float] = {}
 
     @staticmethod
     def _load_providers_from_env() -> list[ProviderConfig]:
         providers: list[ProviderConfig] = []
 
-        # Primary: OpenRouter Free Tier (supports OPENROUTER_API_KEY or legacy LLM_FALLBACK_API_KEY)
+        # Primary: Groq Free Tier (Qwen only)
+        primary_key = os.getenv("LLM_API_KEY", "").strip()
+        if primary_key:
+            primary_base = os.getenv("LLM_BASE_URL", DEFAULT_PRIMARY_BASE_URL).strip()
+            primary_models = _parse_model_list("LLM_MODELS", "LLM_MODEL", DEFAULT_PRIMARY_MODELS)
+            is_groq = "groq.com" in primary_base.lower()
+            groq_otpm = int(os.getenv("GROQ_OTPM_LIMIT", "1000")) if is_groq else None
+            groq_itpm = int(os.getenv("GROQ_ITPM_LIMIT", "7000")) if is_groq else None
+            groq_interval = float(os.getenv("GROQ_MIN_INTERVAL", "2.0")) if is_groq else 0.0
+            for idx, model in enumerate(primary_models, start=1):
+                providers.append(
+                    ProviderConfig(
+                        name=f"primary-{idx}",
+                        api_key=primary_key,
+                        base_url=primary_base,
+                        model=model,
+                        otpm_limit=groq_otpm,
+                        itpm_limit=groq_itpm,
+                        min_interval_seconds=groq_interval,
+                    )
+                )
+
+        # Fallback 1: OpenRouter Free Tier (supports OPENROUTER_API_KEY or legacy LLM_FALLBACK_API_KEY)
         openrouter_key = (
             os.getenv("OPENROUTER_API_KEY", "").strip()
             or os.getenv("LLM_FALLBACK_API_KEY", "").strip()
@@ -123,8 +205,10 @@ class LLMClient:
                 _parse_model_list("LLM_FALLBACK_MODELS", "LLM_FALLBACK_MODEL", DEFAULT_OPENROUTER_MODELS),
             )
             headers = None
-            if "openrouter.ai" in openrouter_base:
+            is_openrouter = "openrouter.ai" in openrouter_base.lower()
+            if is_openrouter:
                 headers = {"X-Title": "AutoLoopAndJudging-CodeforcesTracker"}
+            or_interval = float(os.getenv("OPENROUTER_MIN_INTERVAL", "1.5")) if is_openrouter else 0.0
             for idx, model in enumerate(openrouter_models, start=1):
                 providers.append(
                     ProviderConfig(
@@ -133,10 +217,11 @@ class LLMClient:
                         base_url=openrouter_base,
                         model=model,
                         extra_headers=headers,
+                        min_interval_seconds=or_interval,
                     )
                 )
 
-        # Fallback: DeepSeek Platform
+        # Fallback 2: DeepSeek Platform
         deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         if deepseek_key:
             deepseek_base = os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL).strip()
@@ -195,6 +280,11 @@ class LLMClient:
         msg = str(exc).lower()
         return "429" in msg or "rate limit" in msg or "too many requests" in msg
 
+    @staticmethod
+    def _is_request_too_large(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "request too large" in msg or "expected output tokens exceed" in msg
+
     @classmethod
     def _is_non_retryable(cls, exc: Exception) -> bool:
         code = cls._status_code(exc)
@@ -208,7 +298,7 @@ class LLMClient:
             retry_after = headers.get("retry-after") or headers.get("Retry-After")
             if retry_after:
                 try:
-                    return max(2.0, min(120.0, float(retry_after)))
+                    return max(2.0, min(120.0, float(retry_after) + 1.0))
                 except ValueError:
                     pass
 
@@ -220,30 +310,117 @@ class LLMClient:
                 val /= 1000.0
             elif unit == "m":
                 val *= 60.0
-            return max(2.0, min(120.0, val))
+            return max(2.0, min(120.0, val + 1.0))
 
         return default
 
-    def _ordered_providers(self) -> list[ProviderConfig]:
-        """Return providers not on cooldown first; if all are cooling down, wait for the soonest."""
+    def _prune_usage(self, provider_name: str, now: float) -> list[tuple[float, int, int]]:
+        window = [e for e in self._usage_log.get(provider_name, []) if now - e[0] < 60.0]
+        self._usage_log[provider_name] = window
+        return window
+
+    def _record_usage(self, provider_name: str, input_tokens: int, output_tokens: int) -> None:
         now = time.monotonic()
-        ready = [p for p in self.providers if now >= self._cooldowns.get(p.name, 0.0)]
+        window = self._prune_usage(provider_name, now)
+        window.append((now, max(0, input_tokens), max(0, output_tokens)))
+        self._last_call_ts[provider_name] = now
+
+    @staticmethod
+    def _fits_single_request_limit(provider: ProviderConfig, est_in: int, est_out: int) -> bool:
+        if provider.otpm_limit is not None and est_out > int(provider.otpm_limit * 0.92):
+            return False
+        if provider.itpm_limit is not None and est_in > int(provider.itpm_limit * 0.92):
+            return False
+        return True
+
+    def _window_wait_seconds(self, provider: ProviderConfig, est_in: int, est_out: int, now: float) -> float:
+        if provider.otpm_limit is None and provider.itpm_limit is None:
+            return 0.0
+        window = self._prune_usage(provider.name, now)
+        if not window:
+            return 0.0
+
+        used_in = sum(e[1] for e in window)
+        used_out = sum(e[2] for e in window)
+        wait_sec = 0.0
+
+        if provider.otpm_limit is not None and used_out + est_out > int(provider.otpm_limit * 0.95):
+            # Find earliest timestamp whose expiry frees enough OTPM
+            running = used_out
+            for ts, _i, o in sorted(window, key=lambda e: e[0]):
+                running -= o
+                if running + est_out <= int(provider.otpm_limit * 0.95):
+                    wait_sec = max(wait_sec, (ts + 60.5) - now)
+                    break
+            else:
+                wait_sec = max(wait_sec, (window[-1][0] + 60.5) - now)
+
+        if provider.itpm_limit is not None and used_in + est_in > int(provider.itpm_limit * 0.95):
+            running = used_in
+            for ts, i, _o in sorted(window, key=lambda e: e[0]):
+                running -= i
+                if running + est_in <= int(provider.itpm_limit * 0.95):
+                    wait_sec = max(wait_sec, (ts + 60.5) - now)
+                    break
+            else:
+                wait_sec = max(wait_sec, (window[-1][0] + 60.5) - now)
+
+        return max(0.0, wait_sec)
+
+    def _ordered_providers(self, est_in: int = 0, est_out: int = 0) -> list[ProviderConfig]:
+        """Return providers that fit the request and are not on cooldown/budget-exhausted first."""
+        now = time.monotonic()
+
+        # Skip providers whose per-minute ceiling is smaller than this single request
+        eligible = [p for p in self.providers if self._fits_single_request_limit(p, est_in, est_out)]
+        if eligible and len(eligible) < len(self.providers):
+            skipped = [p.name for p in self.providers if p not in eligible]
+            logger.info(
+                "Routing request (~%d in / ~%d out tokens) past %s to avoid guaranteed 429.",
+                est_in,
+                est_out,
+                ", ".join(skipped),
+            )
+        pool = eligible or list(self.providers)
+
+        ready: list[ProviderConfig] = []
+        delayed: list[tuple[float, ProviderConfig]] = []
+        for p in pool:
+            cd_wait = max(0.0, self._cooldowns.get(p.name, 0.0) - now)
+            win_wait = self._window_wait_seconds(p, est_in, est_out, now)
+            total_wait = max(cd_wait, win_wait)
+            if total_wait <= 0.0:
+                ready.append(p)
+            else:
+                delayed.append((total_wait, p))
+
         if ready:
             return ready
 
-        # All providers are on cooldown: wait for the earliest expiring one and try in expiry order
-        ordered = sorted(self.providers, key=lambda p: self._cooldowns.get(p.name, 0.0))
-        wait_sec = max(0.0, self._cooldowns.get(ordered[0].name, 0.0) - now)
+        # All eligible providers are cooling down or at budget: wait for the soonest one
+        delayed.sort(key=lambda pair: pair[0])
+        wait_sec, soonest = delayed[0]
         if wait_sec > 0:
             logger.info(
-                "All LLM providers are rate-limited; waiting %.1fs for %s (%s).",
+                "All eligible LLM providers are at rate/token limit; waiting %.1fs for %s (%s).",
                 wait_sec,
-                ordered[0].name,
-                ordered[0].model,
+                soonest.name,
+                soonest.model,
             )
             time.sleep(wait_sec)
-        self._cooldowns.pop(ordered[0].name, None)
-        return ordered
+        self._cooldowns.pop(soonest.name, None)
+        return [p for _, p in delayed]
+
+    def _pace_provider(self, provider: ProviderConfig) -> None:
+        if provider.min_interval_seconds <= 0:
+            return
+        last_ts = self._last_call_ts.get(provider.name)
+        if last_ts is None:
+            return
+        elapsed = time.monotonic() - last_ts
+        remaining = provider.min_interval_seconds - elapsed
+        if remaining > 0:
+            time.sleep(remaining)
 
     def chat(
         self,
@@ -252,10 +429,13 @@ class LLMClient:
         *,
         temperature: float = 0.2,
         json_mode: bool = False,
+        max_tokens: int | None = None,
     ) -> str:
-        """Send a chat completion request, retrying and failing over across providers."""
+        """Send a chat completion request, routing by token budget and failing over across providers."""
         last_error: Exception | None = None
-        candidates = self._ordered_providers()
+        est_in = _estimate_tokens(system_prompt) + _estimate_tokens(user_prompt) + 32
+        est_out = max_tokens if max_tokens is not None else min(900, max(256, est_in // 2))
+        candidates = self._ordered_providers(est_in=est_in, est_out=est_out)
         had_failure = False
 
         for provider in candidates:
@@ -263,6 +443,7 @@ class LLMClient:
             use_json_mode = json_mode
             for attempt in range(self.max_retries + 1):
                 try:
+                    self._pace_provider(provider)
                     req: dict[str, Any] = {
                         "model": provider.model,
                         "temperature": temperature,
@@ -273,10 +454,21 @@ class LLMClient:
                     }
                     if use_json_mode:
                         req["response_format"] = {"type": "json_object"}
+                    # Only enforce max_tokens on OTPM-constrained providers (e.g. Groq).
+                    # Reasoning models on OpenRouter/DeepSeek consume max_tokens for internal
+                    # thinking and return empty `message.content` if capped tightly.
+                    if max_tokens is not None and provider.otpm_limit is not None:
+                        req["max_tokens"] = max_tokens
 
                     resp = client.chat.completions.create(**req)
                     raw_content = (resp.choices[0].message.content or "").strip()
                     content = THINK_BLOCK_RE.sub("", raw_content).strip()
+
+                    usage = getattr(resp, "usage", None)
+                    actual_in = getattr(usage, "prompt_tokens", None) or est_in
+                    actual_out = getattr(usage, "completion_tokens", None) or _estimate_tokens(raw_content)
+                    self._record_usage(provider.name, int(actual_in), int(actual_out))
+
                     if not content:
                         raise RuntimeError(f"Empty response from {provider.name} ({provider.model})")
                     if had_failure or provider != self.providers[0]:
@@ -301,6 +493,13 @@ class LLMClient:
                         )
                         use_json_mode = False
                         continue
+                    if self._is_request_too_large(exc):
+                        logger.info(
+                            "Request too large for %s (%s); switching immediately to next model.",
+                            provider.name,
+                            provider.model,
+                        )
+                        break
                     if self._is_rate_limit(exc):
                         cooldown = self._extract_cooldown_seconds(exc)
                         self._cooldowns[provider.name] = time.monotonic() + cooldown
@@ -327,6 +526,7 @@ class LLMClient:
         *,
         schema: dict[str, Any] | None = None,
         temperature: float = 0.1,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Request JSON output, strip fences if present, and optionally validate against a schema."""
         prompt = user_prompt
@@ -338,6 +538,7 @@ class LLMClient:
                 prompt,
                 temperature=temperature,
                 json_mode=True,
+                max_tokens=max_tokens,
             )
             try:
                 parsed = _extract_json(raw)
@@ -456,7 +657,8 @@ def ensure_vietnamese(
         "số liệu thống kê, tên thuật toán tiếng Anh chuyên ngành và tên bài báo/tác giả gốc (nếu có). "
         "Chỉ trả về nội dung tiếng Việt đã chỉnh sửa, không thêm lời bình luận."
     )
-    rewritten = client.chat(system_prompt, text, temperature=0.1)
+    budget = min(3000, max(500, _estimate_tokens(text) + 200))
+    rewritten = _call_chat(client, system_prompt, text, temperature=0.1, max_tokens=budget)
     return rewritten or text
 
 
@@ -492,8 +694,14 @@ def generate_reason(
     if revision_instructions:
         user_prompt += "\n\nYêu cầu chỉnh sửa từ giám khảo:\n- " + "\n- ".join(revision_instructions)
 
-    out = client.chat(system_prompt, user_prompt, temperature=0.2)
+    out = _call_chat(client, system_prompt, user_prompt, temperature=0.2, max_tokens=450)
     return ensure_vietnamese(client, out, context_label=f"reason_vi ({algo['name']})")
+
+
+def _translation_cache_path(blog: dict[str, Any], cache_dir: str | Path) -> Path:
+    key_raw = f"{blog.get('url', '')}||{blog.get('content', '')}"
+    digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:16]
+    return Path(cache_dir) / f"{digest}.md"
 
 
 def translate_blog(
@@ -501,9 +709,30 @@ def translate_blog(
     blog: dict[str, Any],
     translation_cfg: dict[str, Any],
     revision_instructions: list[str] | None = None,
+    *,
+    cache_dir: str | Path | None = None,
 ) -> str:
     """Translate a Codeforces or Chinese blog to Vietnamese in chunks while preserving code, LaTeX, and URLs."""
-    chunk_chars = int(translation_cfg.get("chunk_chars", 6000))
+    # Use local cache on initial pass (when no revision is requested)
+    effective_cache_dir: Path | None = None
+    if revision_instructions is None:
+        if cache_dir is not None:
+            effective_cache_dir = Path(cache_dir)
+        elif type(client) is LLMClient and translation_cfg.get("use_cache", True):
+            effective_cache_dir = Path(translation_cfg.get("cache_dir", ".cache/translations"))
+
+    if effective_cache_dir is not None:
+        cpath = _translation_cache_path(blog, effective_cache_dir)
+        if cpath.exists():
+            try:
+                cached_md = cpath.read_text(encoding="utf-8").strip()
+                if cached_md and is_vietnamese_text(cached_md):
+                    logger.info("Loaded blog translation from cache (%s).", cpath)
+                    return cached_md
+            except Exception as exc:
+                logger.warning("Failed reading translation cache %s: %s", cpath, exc)
+
+    chunk_chars = int(translation_cfg.get("chunk_chars", 8000))
     keep_list = ", ".join(translation_cfg.get("keep_untranslated", ["code_blocks", "latex", "urls", "algorithm_names"]))
 
     system_prompt = (
@@ -521,7 +750,9 @@ def translate_blog(
         user_prompt = f"Phần {idx}/{len(chunks)} của bài viết:\n\n{chunk}"
         if revision_instructions:
             user_prompt += "\n\nLưu ý chỉnh sửa từ giám khảo:\n- " + "\n- ".join(revision_instructions)
-        part = client.chat(system_prompt, user_prompt, temperature=0.1)
+        # Estimate output tokens from chunk size; large chunks auto-route past Groq's 1000 OTPM cap
+        chunk_max_tokens = min(4000, max(1200, _estimate_tokens(chunk) + 400))
+        part = _call_chat(client, system_prompt, user_prompt, temperature=0.1, max_tokens=chunk_max_tokens)
         part = ensure_vietnamese(client, part, context_label=f"translation_vi chunk {idx}/{len(chunks)}")
         translated_parts.append(part)
 
@@ -532,7 +763,16 @@ def translate_blog(
         header_lines.append(f"- **Bài gốc:** {blog.get('url', '')}")
     header_lines.append("")
 
-    return "\n".join(header_lines) + "\n" + "\n\n".join(translated_parts)
+    result = "\n".join(header_lines) + "\n" + "\n\n".join(translated_parts)
+
+    if effective_cache_dir is not None and is_vietnamese_text(result):
+        try:
+            effective_cache_dir.mkdir(parents=True, exist_ok=True)
+            _translation_cache_path(blog, effective_cache_dir).write_text(result, encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Failed writing translation cache: %s", exc)
+
+    return result
 
 
 def summarize_blog(
@@ -560,7 +800,7 @@ def summarize_blog(
         "Giữ nguyên công thức LaTeX, độ phức tạp và tên thuật toán."
     )
 
-    source_excerpt = translated_text[:12000]
+    source_excerpt = translated_text[:9000]
     user_prompt = (
         f"Tiêu đề bài viết: {blog.get('title', '')}\n"
         f"Tác giả: {blog.get('author', '')}\n\n"
@@ -569,8 +809,77 @@ def summarize_blog(
     if revision_instructions:
         user_prompt += "\n\nYêu cầu chỉnh sửa từ giám khảo:\n- " + "\n- ".join(revision_instructions)
 
-    out = client.chat(system_prompt, user_prompt, temperature=0.2)
+    out = _call_chat(client, system_prompt, user_prompt, temperature=0.2, max_tokens=650)
     return ensure_vietnamese(client, out, context_label=f"summary_vi ({blog.get('title', 'blog')})")
+
+
+def generate_reason_and_summary(
+    client: LLMClient,
+    algo: dict[str, Any],
+    focus_rule: dict[str, Any],
+    tag_metrics: dict[str, Any],
+    blog: dict[str, Any],
+    translated_text: str,
+    summary_cfg: dict[str, Any],
+    revision_instructions: list[str] | None = None,
+) -> tuple[str, str]:
+    """Generate both `reason_vi` and `summary_vi` in a single LLM call to save API requests."""
+    max_words = int(summary_cfg.get("max_words", 300))
+    sections = summary_cfg.get(
+        "sections",
+        ["Ý tưởng chính", "Khi nào dùng", "Độ phức tạp", "Cách cài đặt (tóm tắt)", "Lỗi thường gặp"],
+    )
+    sections_md = "\n".join(f"- **{sec}**" for sec in sections)
+
+    system_prompt = (
+        "Bạn là huấn luyện viên lập trình thi đấu Codeforces tiếng Việt. "
+        "Thực hiện ĐỒNG THỜI 2 phần sau, BẮT BUỘC viết 100% bằng tiếng Việt có dấu tự nhiên, "
+        "KHÔNG bịa số liệu hay nội dung không có trong dữ liệu, giữ nguyên LaTeX/độ phức tạp/tên thuật toán.\n\n"
+        "Định dạng đầu ra BẮT BUỘC dùng đúng 2 thẻ đánh dấu:\n"
+        "<<<REASON_VI>>>\n"
+        "(3-5 câu giải thích vì sao thuật toán phù hợp với người dùng; trích dẫn chính xác số liệu, "
+        "nêu rõ focus rule đã kích hoạt; nếu có `paper_ref` thì nêu tên paper, tác giả, năm và giá trị thực chiến)\n"
+        "<<<SUMMARY_VI>>>\n"
+        f"(Tóm tắt bài viết KHÔNG QUÁ {max_words} từ, bắt buộc có đủ các mục:\n{sections_md}\n"
+        "Nếu bài gốc không đề cập mục nào, ghi rõ: 'Bài viết gốc không đề cập')"
+    )
+    payload = {
+        "algorithm": algo["name"],
+        "zh_name": algo.get("zh_name"),
+        "origin": algo.get("origin"),
+        "paper_ref": algo.get("paper_ref"),
+        "algorithm_tags": algo.get("tags", []),
+        "level_range": [algo.get("level_min"), algo.get("level_max")],
+        "triggered_focus_rule": focus_rule,
+        "tag_metrics": tag_metrics,
+    }
+    user_prompt = (
+        f"Dữ liệu thuật toán:\n```json\n{json.dumps(payload, ensure_ascii=False)}\n```\n\n"
+        f"Tiêu đề bài viết: {blog.get('title', '')}\n"
+        f"Tác giả: {blog.get('author', '')}\n\n"
+        f"Nội dung bài viết (trích):\n{translated_text[:8000]}"
+    )
+    if revision_instructions:
+        user_prompt += "\n\nYêu cầu chỉnh sửa từ giám khảo:\n- " + "\n- ".join(revision_instructions)
+
+    raw = _call_chat(client, system_prompt, user_prompt, temperature=0.2, max_tokens=900)
+    match = re.search(
+        r"<<<REASON_VI>>>\s*(.*?)\s*<<<SUMMARY_VI>>>\s*(.*)",
+        raw,
+        flags=re.DOTALL,
+    )
+    if match:
+        reason_vi = ensure_vietnamese(client, match.group(1).strip(), context_label=f"reason_vi ({algo['name']})")
+        summary_vi = ensure_vietnamese(
+            client, match.group(2).strip(), context_label=f"summary_vi ({blog.get('title', 'blog')})"
+        )
+        if reason_vi and summary_vi:
+            return reason_vi, summary_vi
+
+    # Fallback if markers were omitted (e.g. simple mock or model formatting drift)
+    reason_vi = generate_reason(client, algo, focus_rule, tag_metrics, revision_instructions=revision_instructions)
+    summary_vi = summarize_blog(client, blog, translated_text, summary_cfg, revision_instructions=revision_instructions)
+    return reason_vi, summary_vi
 
 
 # ---------------------------------------------------------------------------
@@ -767,6 +1076,49 @@ def decide(
     return "drop"
 
 
+def _compact_rubric_summary(rubric: dict[str, Any]) -> str:
+    """Build a concise text summary of rubric criteria to avoid sending thousands of redundant JSON tokens."""
+    lines = ["Criteria (score 0-5 each):"]
+    for c in rubric.get("criteria", []):
+        cid = c["id"]
+        w = c["weight"]
+        ev = c.get("evaluates", "")
+        anchors = c.get("anchors", {})
+        a5 = anchors.get("5", "")
+        a2 = anchors.get("2", "")
+        a0 = anchors.get("0", "")
+        lines.append(f"- {cid} (weight {w}): {ev} | 5={a5}; 2={a2}; 0={a0}")
+    return "\n".join(lines)
+
+
+TRANSLATION_ISSUE_KEYWORDS = (
+    "translat",
+    "dịch",
+    "bản dịch",
+    "chinese",
+    "tiếng trung",
+    "english",
+    "tiếng anh",
+    "untranslated",
+    "code block",
+    "latex",
+    "attribution",
+    "tác giả",
+    "bài gốc",
+)
+
+
+def _issues_mention_translation(verdict: dict[str, Any]) -> bool:
+    texts: list[str] = []
+    for issue in verdict.get("issues", []):
+        if isinstance(issue, dict):
+            texts.append(str(issue.get("note", "")))
+    for instr in verdict.get("revision_instructions", []):
+        texts.append(str(instr))
+    blob = " ".join(texts).lower()
+    return any(kw in blob for kw in TRANSLATION_ISSUE_KEYWORDS)
+
+
 def judge_suggestion(
     client: LLMClient,
     suggestion: dict[str, Any],
@@ -775,21 +1127,21 @@ def judge_suggestion(
     retries_used: int = 0,
 ) -> dict[str, Any]:
     """Score a suggestion against config/rubric.json and compute weighted_total/decision in code."""
+    rubric_text = _compact_rubric_summary(rubric)
     system_prompt = (
-        "You are a strict, evidence-based judge for a Codeforces algorithm recommendation pipeline. "
-        "Follow the provided rubric guidelines and anchors strictly. "
-        "MANDATORY LANGUAGE CHECK: `reason_vi`, `translation_vi_excerpt`, and `summary_vi` MUST be written in natural Vietnamese "
+        "You are a strict, evidence-based judge for a Codeforces algorithm recommendation pipeline.\n"
+        f"{rubric_text}\n"
+        "Rules:\n"
+        "- Judge only the provided content; quote concrete evidence for any score < 4; never fix content yourself.\n"
+        "- MANDATORY LANGUAGE CHECK: `reason_vi`, `translation_vi_excerpt`, and `summary_vi` MUST be in natural Vietnamese "
         "(only code blocks, LaTeX, URLs, standard CP terms, and original paper titles may stay untranslated). "
-        "If untranslated Chinese or English paragraphs remain, score `translation_summary_accuracy` and/or `presentation` <= 2 "
-        "and instruct the writer to rewrite completely in Vietnamese. "
-        "Quote concrete evidence for every score below 4. "
-        "Return ONLY valid JSON matching judge_output_schema."
+        "If untranslated Chinese/English prose remains, score `translation_summary_accuracy` and/or `presentation` <= 2.\n"
+        "- Return ONLY valid JSON with keys: algorithm (str), scores ({fit_with_weaknesses, difficulty_fit, blog_quality, "
+        "translation_summary_accuracy, presentation}: int 0-5), weighted_total (float 0-5), decision (accept|revise|drop), "
+        "issues ([{criterion, note}]), revision_instructions ([str])."
     )
     user_prompt = json.dumps(
         {
-            "rubric_criteria": rubric["criteria"],
-            "rubric_guidelines": rubric["guidelines"],
-            "output_schema": rubric["judge_output_schema"],
             "context": context,
             "suggestion": {
                 "algorithm": suggestion["algorithm"],
@@ -801,19 +1153,21 @@ def judge_suggestion(
                     "url": (suggestion.get("blog") or {}).get("url"),
                     "is_fallback_doc": (suggestion.get("blog") or {}).get("is_fallback_doc", False),
                 },
-                "blog_source_excerpt": ((suggestion.get("blog") or {}).get("content") or "")[:4000],
-                "translation_vi_excerpt": (suggestion.get("translation_vi") or "")[:4000],
+                "blog_source_excerpt": ((suggestion.get("blog") or {}).get("content") or "")[:2500],
+                "translation_vi_excerpt": (suggestion.get("translation_vi") or "")[:2500],
                 "summary_vi": suggestion.get("summary_vi", ""),
             },
         },
         ensure_ascii=False,
     )
 
-    result = client.chat_json(
+    result = _call_chat_json(
+        client,
         system_prompt,
         user_prompt,
         schema=rubric["judge_output_schema"],
         temperature=0.1,
+        max_tokens=700,
     )
 
     # Always recompute weighted_total and decision in Python per rubric.json
@@ -839,7 +1193,7 @@ def write_and_judge_suggestion(
     topic_cfg: dict[str, Any],
     rubric: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run deterministic pre-checks, then execute the Writer -> Judge -> Revise loop."""
+    """Run deterministic pre-checks, then execute a targeted Writer -> Judge -> Revise loop."""
     suggestion: dict[str, Any] = {
         "algorithm": algo["name"],
         "zh_name": algo.get("zh_name"),
@@ -871,24 +1225,83 @@ def write_and_judge_suggestion(
         }
 
     max_retries = int(rubric["decision"]["max_retries_on_invalid"])
+    min_score = int(rubric["decision"]["min_score_per_criterion"])
     learning_cfg = topic_cfg["suggestion"]["learning_material"]
+    translation_cfg = dict(learning_cfg["translation"])
+    runtime_cache = topic_cfg.get("runtime", {}).get("cache", {})
+    if "translation_cache_dir" in runtime_cache and "cache_dir" not in translation_cfg:
+        translation_cfg["cache_dir"] = runtime_cache["translation_cache_dir"]
+
     revision_instructions: list[str] | None = None
     verdict: dict[str, Any] = {}
 
     for attempt in range(max_retries + 1):
-        suggestion["reason_vi"] = generate_reason(
-            client, algo, focus_rule, tag_metrics, revision_instructions=revision_instructions
-        )
-        suggestion["translation_vi"] = translate_blog(
-            client, blog, learning_cfg["translation"], revision_instructions=revision_instructions
-        )
-        suggestion["summary_vi"] = summarize_blog(
-            client,
-            blog,
-            suggestion["translation_vi"],
-            learning_cfg["summary"],
-            revision_instructions=revision_instructions,
-        )
+        if attempt == 0:
+            suggestion["translation_vi"] = translate_blog(client, blog, translation_cfg)
+            reason_vi, summary_vi = generate_reason_and_summary(
+                client,
+                algo,
+                focus_rule,
+                tag_metrics,
+                blog,
+                suggestion["translation_vi"],
+                learning_cfg["summary"],
+            )
+            suggestion["reason_vi"] = reason_vi
+            suggestion["summary_vi"] = summary_vi
+        else:
+            scores = verdict.get("scores", {})
+            need_reason = int(scores.get("fit_with_weaknesses", 5)) < 4
+            need_translation = (
+                int(scores.get("translation_summary_accuracy", 5)) < 4
+                and _issues_mention_translation(verdict)
+            )
+            need_summary = (
+                int(scores.get("translation_summary_accuracy", 5)) < 4
+                or int(scores.get("presentation", 5)) < 4
+            )
+            if not (need_reason or need_translation or need_summary):
+                need_reason = True
+                need_summary = True
+
+            logger.info(
+                "Targeted revision %d for '%s' (reason=%s, translation=%s, summary=%s).",
+                attempt,
+                algo["name"],
+                need_reason,
+                need_translation,
+                need_summary,
+            )
+            if need_translation:
+                suggestion["translation_vi"] = translate_blog(
+                    client, blog, translation_cfg, revision_instructions=revision_instructions
+                )
+            if need_reason and need_summary:
+                reason_vi, summary_vi = generate_reason_and_summary(
+                    client,
+                    algo,
+                    focus_rule,
+                    tag_metrics,
+                    blog,
+                    suggestion["translation_vi"],
+                    learning_cfg["summary"],
+                    revision_instructions=revision_instructions,
+                )
+                suggestion["reason_vi"] = reason_vi
+                suggestion["summary_vi"] = summary_vi
+            else:
+                if need_reason:
+                    suggestion["reason_vi"] = generate_reason(
+                        client, algo, focus_rule, tag_metrics, revision_instructions=revision_instructions
+                    )
+                if need_summary:
+                    suggestion["summary_vi"] = summarize_blog(
+                        client,
+                        blog,
+                        suggestion["translation_vi"],
+                        learning_cfg["summary"],
+                        revision_instructions=revision_instructions,
+                    )
 
         verdict = judge_suggestion(
             client,
@@ -906,6 +1319,22 @@ def write_and_judge_suggestion(
         )
         if verdict["decision"] in {"accept", "drop"}:
             return suggestion, verdict
+
+        # Fail fast if unfixable criteria (blog_quality or difficulty_fit) triggered the veto
+        scores = verdict.get("scores", {})
+        if (
+            int(scores.get("blog_quality", min_score)) < min_score
+            or int(scores.get("difficulty_fit", min_score)) < min_score
+        ):
+            logger.info(
+                "Dropping '%s' early: unfixable criterion below %d (scores=%s).",
+                algo["name"],
+                min_score,
+                scores,
+            )
+            verdict["decision"] = "drop"
+            return suggestion, verdict
+
         revision_instructions = verdict.get("revision_instructions") or [
             f"{i['criterion']}: {i['note']}" for i in verdict.get("issues", [])
         ]

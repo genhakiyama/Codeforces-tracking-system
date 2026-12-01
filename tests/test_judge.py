@@ -314,7 +314,10 @@ def test_llm_client_immediate_swap_and_cooldown_on_429() -> None:
     ]
 
 
-def test_load_providers_openrouter_primary_and_deepseek_fallback(monkeypatch: Any) -> None:
+def test_load_providers_keeps_qwen_only_on_groq_and_excludes_gpt_oss(monkeypatch: Any) -> None:
+    monkeypatch.setenv("LLM_API_KEY", "groq-test-key")
+    monkeypatch.delenv("LLM_MODELS", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
     monkeypatch.delenv("OPENROUTER_MODELS", raising=False)
     monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
@@ -326,12 +329,11 @@ def test_load_providers_openrouter_primary_and_deepseek_fallback(monkeypatch: An
 
     providers = LLMClient._load_providers_from_env()
     names = [p.name for p in providers]
-    assert names[0] == "openrouter-1"
-    assert providers[0].base_url == "https://openrouter.ai/api/v1"
-    assert providers[0].model == "nvidia/nemotron-3-ultra-550b-a55b:free"
-    assert names.index("openrouter-1") < names.index("deepseek-1")
-    # Groq should no longer be loaded
-    assert all("groq.com" not in p.base_url for p in providers)
+    assert names[0] == "primary-1"
+    assert providers[0].model == "qwen/qwen3.8-27b"
+    assert names.index("primary-1") < names.index("openrouter-1") < names.index("deepseek-1")
+    # Only Qwen on Groq — no gpt-oss models
+    assert all("gpt-oss" not in p.model for p in providers)
 
 
 def test_chinese_blog_pre_checks_and_tavily_discovery(monkeypatch: Any) -> None:
@@ -435,3 +437,251 @@ def test_vietnamese_language_guard_and_rewrite() -> None:
     rewritten = ensure_vietnamese(mock, bad_zh, context_label="test")
     assert mock.calls == 1
     assert is_vietnamese_text(rewritten) is True
+
+
+def test_proactive_routing_skips_groq_when_request_exceeds_otpm_or_window() -> None:
+    p1 = ProviderConfig(
+        "primary-1",
+        "k1",
+        "https://api.groq.com/openai/v1",
+        "qwen/qwen3.8-27b",
+        otpm_limit=1000,
+        itpm_limit=7000,
+    )
+    p2 = ProviderConfig(
+        "openrouter-1",
+        "k2",
+        "https://openrouter.ai/api/v1",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+    )
+    client = LLMClient(providers=[p1, p2], max_retries=0, retry_base_delay=0)
+    calls: list[tuple[str, int | None]] = []
+
+    class Usage:
+        def __init__(self, p: int, c: int) -> None:
+            self.prompt_tokens = p
+            self.completion_tokens = c
+
+    class FakeOpenAI:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw: Any) -> Any:
+                    calls.append((kw["model"], kw.get("max_tokens")))
+
+                    class Msg:
+                        content = "Nội dung tiếng Việt ngắn gọn."
+
+                    class Choice:
+                        message = Msg()
+
+                    class Resp:
+                        choices = [Choice()]
+                        usage = Usage(200, 850)
+
+                    return Resp()
+
+    client._clients = {
+        f"{p1.base_url}|{p1.api_key}": FakeOpenAI(),
+        f"{p2.base_url}|{p2.api_key}": FakeOpenAI(),
+    }
+
+    # 1. Large translation request (max_tokens=2000 > 1000 OTPM) skips Groq completely
+    # OpenRouter has no otpm_limit, so max_tokens is omitted to avoid truncating reasoning models
+    client.chat("sys", "usr", max_tokens=2000)
+    assert calls[-1] == ("nvidia/nemotron-3-ultra-550b-a55b:free", None)
+
+    # 2. Small request (max_tokens=450) uses Groq (with max_tokens enforced) and records 850 output tokens
+    client.chat("sys", "usr", max_tokens=450)
+    assert calls[-1] == ("qwen/qwen3.8-27b", 450)
+
+    # 3. Immediate next small request (450 + 850 > 950) proactively routes to OpenRouter instead of hitting 429
+    client.chat("sys", "usr", max_tokens=450)
+    assert calls[-1] == ("nvidia/nemotron-3-ultra-550b-a55b:free", None)
+
+
+def test_selective_revision_skips_retranslation_and_fails_fast_on_bad_blog() -> None:
+    sug, state, ps_index, solved = _base_valid_fixture()
+    algo = next(e for e in CATALOG if e["name"] == "Digit DP")
+
+    class CountingMockLLM(LLMClient):
+        def __init__(self) -> None:
+            self.chat_prompts: list[str] = []
+            self.judge_calls = 0
+
+        def chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            *,
+            temperature: float = 0.2,
+            json_mode: bool = False,
+            max_tokens: int | None = None,
+        ) -> str:
+            self.chat_prompts.append(system_prompt)
+            if "<<<REASON_VI>>>" in system_prompt:
+                return (
+                    "<<<REASON_VI>>>\n"
+                    "Thuật toán Digit DP rất phù hợp với bạn vì tỷ lệ sai ở tag dp cao.\n"
+                    "<<<SUMMARY_VI>>>\n"
+                    "- **Ý tưởng chính**: Quy hoạch động theo từng chữ số."
+                )
+            return "Bản dịch tiếng Việt hoàn chỉnh cho bài viết về Digit DP."
+
+        def chat_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            *,
+            schema: dict[str, Any] | None = None,
+            temperature: float = 0.1,
+            max_tokens: int | None = None,
+        ) -> dict[str, Any]:
+            self.judge_calls += 1
+            if self.judge_calls == 1:
+                # Only fit_with_weaknesses failed; translation & summary are fine (4)
+                return {
+                    "algorithm": "Digit DP",
+                    "scores": {
+                        "fit_with_weaknesses": 2,
+                        "difficulty_fit": 4,
+                        "blog_quality": 4,
+                        "translation_summary_accuracy": 4,
+                        "presentation": 4,
+                    },
+                    "weighted_total": 3.4,
+                    "decision": "revise",
+                    "issues": [{"criterion": "fit_with_weaknesses", "note": "Cite exact WA rate."}],
+                    "revision_instructions": ["Cite exact WA rate 60%."],
+                }
+            return {
+                "algorithm": "Digit DP",
+                "scores": {
+                    "fit_with_weaknesses": 5,
+                    "difficulty_fit": 4,
+                    "blog_quality": 4,
+                    "translation_summary_accuracy": 4,
+                    "presentation": 4,
+                },
+                "weighted_total": 4.3,
+                "decision": "accept",
+                "issues": [],
+                "revision_instructions": [],
+            }
+
+    mock = CountingMockLLM()
+    _, verdict = write_and_judge_suggestion(
+        client=mock,
+        algo=algo,
+        problems=sug["problems"],
+        blog=sug["blog"],
+        focus_rule={"rule": "high_wa_rate", "label": "tag có tỷ lệ sai cao", "tag": "dp"},
+        tag_metrics={"dp": {"attempts": 5, "wrong": 3, "wa_rate": 0.6}},
+        context={"handle": "Raiden_Shougun"},
+        catalog=CATALOG,
+        state=state,
+        problemset_index=ps_index,
+        solved_keys=solved,
+        topic_cfg=TOPIC_CFG,
+        rubric=RUBRIC,
+    )
+    assert verdict["decision"] == "accept"
+    assert mock.judge_calls == 2
+    # Attempt 0: 1 translate + 1 combined reason&summary = 2 calls
+    # Attempt 1: only 1 generate_reason call (no re-translation, no re-summary!)
+    assert len(mock.chat_prompts) == 3
+
+    # Fail-fast when blog_quality < 2 (unfixable by text revision)
+    class BadBlogJudgeLLM(CountingMockLLM):
+        def chat_json(self, *a: Any, **kw: Any) -> dict[str, Any]:
+            self.judge_calls += 1
+            return {
+                "algorithm": "Digit DP",
+                "scores": {
+                    "fit_with_weaknesses": 4,
+                    "difficulty_fit": 4,
+                    "blog_quality": 1,
+                    "translation_summary_accuracy": 4,
+                    "presentation": 4,
+                },
+                "weighted_total": 3.4,
+                "decision": "revise",
+                "issues": [{"criterion": "blog_quality", "note": "Unrelated blog."}],
+                "revision_instructions": ["Pick another blog."],
+            }
+
+    bad_mock = BadBlogJudgeLLM()
+    _, bad_verdict = write_and_judge_suggestion(
+        client=bad_mock,
+        algo=algo,
+        problems=sug["problems"],
+        blog=sug["blog"],
+        focus_rule={"rule": "high_wa_rate", "label": "tag có tỷ lệ sai cao", "tag": "dp"},
+        tag_metrics={"dp": {"attempts": 5, "wrong": 3, "wa_rate": 0.6}},
+        context={"handle": "Raiden_Shougun"},
+        catalog=CATALOG,
+        state=state,
+        problemset_index=ps_index,
+        solved_keys=solved,
+        topic_cfg=TOPIC_CFG,
+        rubric=RUBRIC,
+    )
+    assert bad_verdict["decision"] == "drop"
+    assert bad_mock.judge_calls == 1
+
+
+def test_translation_and_tavily_local_caches(tmp_path: Path, monkeypatch: Any) -> None:
+    from src.blogs import search_chinese_blog_with_tavily
+    from src.llm import translate_blog
+
+    # 1. Translation cache avoids repeat LLM calls
+    class OneShotLLM(LLMClient):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(self, system_prompt: str, user_prompt: str, *, temperature: float = 0.2, json_mode: bool = False, max_tokens: int | None = None) -> str:
+            self.calls += 1
+            return "Đây là bản dịch tiếng Việt đã được lưu bộ nhớ đệm."
+
+    llm = OneShotLLM()
+    blog = {"title": "Test", "author": "author", "url": "https://oi-wiki.org/test", "content": "Hello world"}
+    t_cfg = TOPIC_CFG["suggestion"]["learning_material"]["translation"]
+    t_cache = tmp_path / "translations"
+
+    first = translate_blog(llm, blog, t_cfg, cache_dir=t_cache)
+    second = translate_blog(llm, blog, t_cfg, cache_dir=t_cache)
+    assert first == second
+    assert llm.calls == 1
+
+    # 2. Tavily cache avoids repeat HTTP calls
+    http_calls = 0
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "results": [
+                    {
+                        "url": "https://oi-wiki.org/dp/number/",
+                        "title": "数位 DP - OI Wiki",
+                        "score": 0.9,
+                        "raw_content": "数位 DP（Digit DP）是 OI 中常见的动态规划模型。" * 40,
+                    }
+                ]
+            }
+
+    def fake_post(*a: Any, **kw: Any) -> FakeResp:
+        nonlocal http_calls
+        http_calls += 1
+        return FakeResp()
+
+    monkeypatch.setattr("src.blogs.requests.post", fake_post)
+    algo = next(e for e in CATALOG if e["name"] == "Digit DP")
+    tv_cache = tmp_path / "tavily"
+
+    r1 = search_chinese_blog_with_tavily(algo, None, {"suggested": []}, TOPIC_CFG, api_key="k", cache_dir=tv_cache)
+    r2 = search_chinese_blog_with_tavily(algo, None, {"suggested": []}, TOPIC_CFG, api_key="k", cache_dir=tv_cache)
+    assert r1 is not None and r2 is not None and r1["url"] == r2["url"]
+    assert http_calls == 1

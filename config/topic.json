@@ -195,7 +195,7 @@
         "enabled": true,
         "target_language": "vi",
         "mode": "full",
-        "chunk_chars": 6000,
+        "chunk_chars": 8000,
         "keep_untranslated": ["code_blocks", "latex", "urls", "algorithm_names"],
         "keep_english_terms": true,
         "include_original_link": true,
@@ -250,7 +250,9 @@
     "cache": {
       "problemset_ttl_hours": 24,
       "problemset_cache_file": ".cache/problemset.json",
-      "blogs_cache_dir": ".cache/blogs/"
+      "blogs_cache_dir": ".cache/blogs/",
+      "translation_cache_dir": ".cache/translations/",
+      "tavily_cache_dir": ".cache/tavily/"
     },
     "log_file": "logs/codeforces_tracker.log"
   },

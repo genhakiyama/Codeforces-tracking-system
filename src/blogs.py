@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
+import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urljoin, urlparse
 
@@ -173,8 +177,10 @@ def search_chinese_blog_with_tavily(
     *,
     api_key: str | None = None,
     timeout: float = 20.0,
+    cache_dir: str | Path | None = None,
+    cache_ttl_hours: float = 168.0,
 ) -> dict[str, Any] | None:
-    """Research and retrieve the best Chinese CP tutorial blog via Tavily Search API."""
+    """Research and retrieve the best Chinese CP tutorial blog via Tavily Search API (with local cache)."""
     key = (api_key if api_key is not None else os.getenv("TAVILY_API_KEY", "")).strip()
     if not key:
         logger.debug("TAVILY_API_KEY not set; skipping Tavily Chinese blog research.")
@@ -198,22 +204,54 @@ def search_chinese_blog_with_tavily(
     algo_query_name = f"{algo['zh_name']} {algo['name']}" if algo.get("zh_name") else algo["name"]
     query = query_template.format(algorithm=algo_query_name)
 
-    payload: dict[str, Any] = {
-        "api_key": key,
-        "query": query,
-        "search_depth": tavily_cfg.get("search_depth", "advanced"),
-        "max_results": int(tavily_cfg.get("max_results", 5)),
-        "include_domains": list(chinese_domains),
-        "include_raw_content": bool(tavily_cfg.get("include_raw_content", True)),
-    }
+    # Local cache lookup (skip disk cache when test passes explicit api_key without cache_dir)
+    effective_cache_dir: Path | None = None
+    if cache_dir is not None:
+        effective_cache_dir = Path(cache_dir)
+    elif api_key is None and tavily_cfg.get("use_cache", True):
+        runtime_cache = topic_cfg.get("runtime", {}).get("cache", {})
+        effective_cache_dir = Path(runtime_cache.get("tavily_cache_dir", ".cache/tavily"))
 
-    try:
-        resp = requests.post(TAVILY_SEARCH_URL, json=payload, timeout=timeout)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as exc:
-        logger.warning("Tavily search failed for '%s': %s", algo["name"], exc)
-        return None
+    cache_path: Path | None = None
+    data: dict[str, Any] | None = None
+    if effective_cache_dir is not None:
+        digest = hashlib.sha256(f"{query}||{','.join(chinese_domains)}".encode("utf-8")).hexdigest()[:16]
+        cache_path = effective_cache_dir / f"{digest}.json"
+        if cache_path.exists():
+            try:
+                age = time.time() - cache_path.stat().st_mtime
+                if age <= float(cache_ttl_hours) * 3600.0:
+                    cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if isinstance(cached, dict) and isinstance(cached.get("results"), list):
+                        logger.info("Loaded Tavily results for '%s' from cache (%s).", algo["name"], cache_path)
+                        data = cached
+            except Exception as exc:
+                logger.warning("Failed reading Tavily cache %s: %s", cache_path, exc)
+
+    if data is None:
+        payload: dict[str, Any] = {
+            "api_key": key,
+            "query": query,
+            "search_depth": tavily_cfg.get("search_depth", "advanced"),
+            "max_results": int(tavily_cfg.get("max_results", 5)),
+            "include_domains": list(chinese_domains),
+            "include_raw_content": bool(tavily_cfg.get("include_raw_content", True)),
+        }
+
+        try:
+            resp = requests.post(TAVILY_SEARCH_URL, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            logger.warning("Tavily search failed for '%s': %s", algo["name"], exc)
+            return None
+
+        if cache_path is not None and isinstance(data, dict) and data.get("results"):
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            except Exception as exc:
+                logger.warning("Failed writing Tavily cache %s: %s", cache_path, exc)
 
     results = data.get("results") or []
     if not results:
